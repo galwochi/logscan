@@ -1,0 +1,388 @@
+"""
+LogScan Storage & Index — LogStore (US-07)
+
+The application-facing half of the Storage & Index component; schema.py
+defines the tables, this module is the API everything else (ingestion
+pipeline, UI, Detection Engine) actually calls.
+
+Takes no hard dependency on logscan_parsing's NormalizedLogRecord class --
+insert()/insert_many() accept anything exposing the same 14 attributes
+(id, timestamp, severity, source, logger, message, stack_trace, tags,
+raw_line, format, redacted_fields, file_offset, line_number, ingested_at),
+duck-typed, matching the pattern already used between US-05 and US-06.
+`severity` may be a plain string or an Enum with a `.value` (e.g. US-06's
+`Severity`) -- both are normalized to their string form before storage.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable, List, Optional
+
+from logscan_desktop_app.app_logging import get_logger
+
+from .schema import connect
+
+__all__ = ["LogStore", "RetentionResult", "row_to_dict"]
+
+logger = get_logger(__name__)
+
+
+def _severity_str(value: Any) -> str:
+    return value.value if hasattr(value, "value") else str(value)
+
+
+def row_to_dict(row) -> dict:
+    """Turns a sqlite3.Row from the log_records table into a plain dict, JSON-decoding
+    the tags/redacted_fields columns. Public (not prefixed) because US-08's query engine
+    -- and anything else that runs its own SQL against LogStore.connection -- needs the
+    exact same row shape `search()`/`get_by_id()` return, not a second, drifting copy."""
+    d = dict(row)
+    d["tags"] = json.loads(d["tags"]) if d.get("tags") else []
+    d["redacted_fields"] = json.loads(d["redacted_fields"]) if d.get("redacted_fields") else []
+    return d
+
+
+_row_to_dict = row_to_dict  # internal alias kept so existing call sites below read unchanged
+
+
+@dataclass
+class RetentionResult:
+    deleted_by_age: int
+    deleted_by_disk_pressure: int
+    remaining: int
+    free_bytes_after: Optional[int]
+
+    @property
+    def total_deleted(self) -> int:
+        return self.deleted_by_age + self.deleted_by_disk_pressure
+
+
+class LogStore:
+    # US-01 confirmed retention decision: hard, non-configurable.
+    MAX_AGE_DAYS = 30
+    MIN_FREE_DISK_BYTES = 5 * 1024 ** 3  # 5GB
+
+    def __init__(self, db_path: str, disk_free_bytes_fn: Optional[Callable[[], int]] = None):
+        self.db_path = db_path
+        self._conn = connect(db_path)
+        # Injectable so tests (and any future "which volume?" config) don't depend on the
+        # real filesystem's free space -- defaults to the actual disk holding the DB file.
+        self._disk_free_bytes_fn = disk_free_bytes_fn or self._real_disk_free_bytes
+
+    def _real_disk_free_bytes(self) -> int:
+        directory = Path(self.db_path).resolve().parent
+        if self.db_path == ":memory:":
+            directory = Path(".").resolve()
+        return shutil.disk_usage(directory).free
+
+    @property
+    def connection(self):
+        """The underlying sqlite3.Connection, exposed deliberately (not just via the
+        private `_conn`) as the escape hatch for read-only, ad-hoc SQL that `search()`'s
+        fixed filter set can't express -- e.g. US-08's query-language engine compiles a
+        boolean AND/OR/NOT tree straight to SQL against `log_records`/`log_records_fts`
+        rather than this class trying to anticipate every possible query shape. Callers
+        should treat this as read-mostly: writes should still go through insert()/
+        enforce_retention() so the FTS triggers and idempotency guarantees stay intact."""
+        return self._conn
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    # ---- writes ----
+
+    def insert(self, record: Any, stored_at: Optional[float] = None) -> bool:
+        """Inserts one NormalizedLogRecord-like object. Returns False (no-op, not an
+        error) if a record with this id is already stored -- makes re-ingestion after
+        a restart/crash safe to just replay rather than needing its own dedup logic."""
+        inserted = self._insert_row(record, stored_at)
+        self._conn.commit()
+        return inserted
+
+    def _insert_row(self, record: Any, stored_at: Optional[float] = None) -> bool:
+        """Executes the INSERT for one record but does NOT commit -- shared by
+        insert() (commits immediately, one row at a time) and insert_many()
+        (batches every row into a single commit; see that method's docstring
+        for why the two need different commit granularity).
+
+        Disclosed deviation (added 2026-08-12, after Gal hit
+        `OverflowError: Python int too large to convert to SQLite INTEGER`
+        mid-ingest, which crashed out of `_on_worker_finished` entirely --
+        no record got stored, the progress bar stayed stuck on "Saving...",
+        and the Add Logs queue never advanced to the next file, which is
+        indistinguishable from a real freeze from where Gal was sitting):
+        one pathological record (a `file_offset`/`line_number` outside
+        SQLite's 64-bit INTEGER range -- see the second bug fixed
+        alongside this one, ingest_pipeline.py's real_context_lines/
+        watcher.py notes) used to take the ENTIRE batch down with it,
+        since sqlite3 raises OverflowError before the statement even
+        executes. A single bad row out of tens of thousands should be
+        skipped and logged, not lose the whole file's worth of otherwise-
+        good records. Also broadened to sqlite3.Error for the same reason
+        -- any other single-row constraint/type problem should be
+        isolated the same way, not propagate up through insert_many() ->
+        add_records() -> _on_worker_finished() and abort mid-file."""
+        import time
+        params = (
+            record.id,
+            record.timestamp.isoformat() if getattr(record, "timestamp", None) else None,
+            _severity_str(record.severity),
+            record.source,
+            record.logger,
+            record.message,
+            record.stack_trace,
+            json.dumps(list(record.tags)),
+            record.raw_line,
+            record.format,
+            json.dumps(list(record.redacted_fields)),
+            record.file_offset,
+            record.line_number,
+            record.ingested_at,
+            stored_at if stored_at is not None else time.time(),
+        )
+        try:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO log_records
+                    (id, timestamp, severity, source, logger, message, stack_trace, tags,
+                     raw_line, format, redacted_fields, file_offset, line_number, ingested_at, stored_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+        except (OverflowError, sqlite3.Error) as exc:
+            logger.warning(
+                "skipping one unstorable record (id=%r, source=%r, line=%r): %s",
+                getattr(record, "id", "?"),
+                getattr(record, "source", "?"),
+                getattr(record, "line_number", "?"),
+                exc,
+            )
+            return False
+        return cur.rowcount > 0
+
+    def insert_many(
+        self,
+        records: Iterable[Any],
+        on_progress: Optional[Callable[[int], None]] = None,
+        progress_every: int = 500,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> int:
+        """Returns the number of records actually inserted (excludes duplicates).
+
+        Batches every record into ONE transaction/commit instead of calling
+        insert() per record (disclosed deviation -- see
+        _vendored_storage/__init__.py). insert()'s one-commit-per-row
+        behavior is fine for the odd standalone insert, but committing is a
+        real disk flush: for a real ingested file (Gal, 2026-08-12: a
+        51MB/~150,000-record file), that's ~150,000 synchronous flushes
+        called from the UI thread -- minutes of a frozen, "Not Responding"
+        window, not because parsing was slow (that part already runs on a
+        background thread, see ingest_worker.py) but because storing the
+        parsed result afterward was. One commit for the whole batch turns
+        that into a fraction of a second.
+
+        `on_progress`/`progress_every` (added 2026-08-12, third disclosed
+        deviation in this file -- see _vendored_storage/__init__.py):
+        purely additive and optional, default None preserves the exact
+        prior behavior. This decouples two things that used to be
+        conflated: how often the WHOLE batch commits to disk (still
+        exactly once, at the end -- unchanged) from how often a caller
+        gets a chance to do something else (e.g. pump the Qt event loop)
+        partway through a big batch. The caller used to get this by
+        calling insert_many() repeatedly in small pieces from the outside
+        (add_logs_view.py's old chunking), one commit per piece -- which
+        seemed harmless until logscan.log showed each 5,000-record piece's
+        commit alone taking 1.6-6.5 SECONDS on Gal's real machine (~30
+        such stalls back to back per ~150,000-record file is exactly what
+        Windows was flagging "Not Responding" for). Calling on_progress
+        from inside a single still-one-commit batch gets the same "stay
+        responsive" benefit without paying an extra fsync at every
+        checkpoint -- only the one at the very end, same as before.
+
+        `should_cancel` (added 2026-08-12, same day, fourth disclosed
+        deviation -- after Gal's logscan.log showed a 208MB/~1,000,000-
+        record file taking 4.5 MINUTES to store, with the Cancel button
+        disabled for that entire phase -- an uninterruptible multi-minute
+        wait with no way out): checked at the same progress_every
+        checkpoints as on_progress. If it returns True, the loop stops
+        inserting further records immediately, commits whatever WAS
+        already inserted, and returns early. That partial progress is
+        KEPT, not rolled back -- throwing away several minutes of real
+        disk work on cancel would be worse than a partially-stored file,
+        and `INSERT OR IGNORE`'s existing id-based dedup means re-adding
+        the same file later safely picks up only the records that didn't
+        make it in yet, not a fresh duplicate copy of everything."""
+        count = 0
+        total = 0
+        for total, r in enumerate(records, start=1):
+            if self._insert_row(r):
+                count += 1
+            if total % progress_every == 0:
+                if on_progress is not None:
+                    on_progress(total)
+                if should_cancel is not None and should_cancel():
+                    self._conn.commit()
+                    return count
+        self._conn.commit()
+        if on_progress is not None and total and total % progress_every != 0:
+            on_progress(total)  # final call always reflects the true total, not just the last checkpoint
+        return count
+
+    def retag_source_as_reference_file(self, source: str) -> int:
+        """US-40 (2026-08-19, seventh disclosed deviation -- see this
+        package's own __init__.py). Appends the "reference_file" tag to
+        every already-stored row for `source` that doesn't already have
+        it. Added specifically because a STREAMING ingest (see
+        ingest_pipeline.py's US-40 update) can no longer do the
+        all-or-nothing "every record in this file was unrecognized"
+        reference-file check inline before returning, the way the
+        original, non-streaming ingest_file() still does -- by the time a
+        streamed file reaches end-of-file, every record has already been
+        committed. This is the same tag, applied after the fact instead
+        of before, via a single scoped UPDATE rather than needing the
+        whole file's records in memory again.
+
+        Uses SQLite's built-in JSON1 functions (confirmed available in
+        this environment) rather than reading every row back into Python
+        and re-writing it one at a time -- one statement, one commit,
+        regardless of how many rows `source` has. Idempotent: a row that
+        already carries the tag (e.g. a re-ingest of the same file) is
+        left untouched, matched via a correlated json_each() rather than
+        a raw substring check, so a tag name that happened to be a
+        substring of another tag could never cause a false skip.
+
+        Returns the number of rows actually updated (0 is a normal,
+        harmless outcome -- e.g. every row already had the tag, or
+        `source` matched no rows at all)."""
+        cur = self._conn.execute(
+            """
+            UPDATE log_records
+            SET tags = json_insert(tags, '$[#]', 'reference_file')
+            WHERE source = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM json_each(log_records.tags) WHERE json_each.value = 'reference_file'
+              )
+            """,
+            (source,),
+        )
+        self._conn.commit()
+        return cur.rowcount
+
+    # ---- reads ----
+
+    def count(self) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM log_records").fetchone()[0]
+
+    def get_by_id(self, record_id: str) -> Optional[dict]:
+        row = self._conn.execute("SELECT * FROM log_records WHERE id = ?", (record_id,)).fetchone()
+        return _row_to_dict(row) if row else None
+
+    def search(
+        self,
+        query: Optional[str] = None,
+        severity: Optional[str] = None,
+        source: Optional[str] = None,
+        format: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[dict]:
+        """Full-text search over message/stack_trace/raw_line (FTS5, bm25-ranked) when
+        `query` is given; otherwise returns the most recent records first. All filter
+        args are optional and combine with AND. `since`/`until` are ISO 8601 timestamp
+        strings (inclusive) filtering on the record's `timestamp` column -- safe to rely
+        on for range queries because US-06's Normalizer always populates `timestamp` with
+        at least a best-effort value, never leaves it blank."""
+        where = []
+        params: List[Any] = []
+
+        if query:
+            base = (
+                "SELECT lr.*, bm25(log_records_fts) AS rank FROM log_records lr "
+                "JOIN log_records_fts ON log_records_fts.rowid = lr.rowid "
+                "WHERE log_records_fts MATCH ?"
+            )
+            params.append(query)
+            order = "ORDER BY rank"
+        else:
+            base = "SELECT lr.* FROM log_records lr WHERE 1=1"
+            order = "ORDER BY lr.ingested_at DESC"
+
+        if severity:
+            where.append("lr.severity = ?")
+            params.append(_severity_str(severity))
+        if source:
+            where.append("lr.source = ?")
+            params.append(source)
+        if format:
+            where.append("lr.format = ?")
+            params.append(format)
+        if since:
+            where.append("lr.timestamp >= ?")
+            params.append(since)
+        if until:
+            where.append("lr.timestamp <= ?")
+            params.append(until)
+
+        sql = base + ("".join(f" AND {c}" for c in where)) + f" {order} LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+    # ---- retention (US-01 confirmed: 30-day window OR 5GB-free-disk hard trigger,
+    #      whichever fires, oldest-first deletion, not configurable) ----
+
+    def enforce_retention(self, now: float) -> RetentionResult:
+        cutoff = now - self.MAX_AGE_DAYS * 86400
+        deleted_by_age = self._delete_where("ingested_at < ?", (cutoff,))
+        if deleted_by_age:
+            self._conn.execute("PRAGMA incremental_vacuum")
+            self._conn.commit()
+
+        deleted_by_disk_pressure = 0
+        free_bytes = self._disk_free_bytes_fn()
+        # Delete oldest-first in small batches, rechecking free space after each batch,
+        # until either we clear the threshold or run out of rows -- avoids deleting more
+        # than necessary, and avoids re-statting the disk on every single row.
+        BATCH = 100
+        while free_bytes < self.MIN_FREE_DISK_BYTES:
+            n = self._delete_oldest(BATCH)
+            if n == 0:
+                break
+            deleted_by_disk_pressure += n
+            self._conn.execute("PRAGMA incremental_vacuum")  # actually return freed pages to the OS
+            self._conn.commit()
+            free_bytes = self._disk_free_bytes_fn()
+
+        return RetentionResult(
+            deleted_by_age=deleted_by_age,
+            deleted_by_disk_pressure=deleted_by_disk_pressure,
+            remaining=self.count(),
+            free_bytes_after=free_bytes,
+        )
+
+    def _delete_where(self, clause: str, params: tuple) -> int:
+        cur = self._conn.execute(f"DELETE FROM log_records WHERE {clause}", params)
+        self._conn.commit()
+        return cur.rowcount
+
+    def _delete_oldest(self, n: int) -> int:
+        cur = self._conn.execute(
+            "DELETE FROM log_records WHERE rowid IN "
+            "(SELECT rowid FROM log_records ORDER BY ingested_at ASC LIMIT ?)",
+            (n,),
+        )
+        self._conn.commit()
+        return cur.rowcount

@@ -1,0 +1,432 @@
+"""Overview Dashboard view (US-12 wireframe: nav-dashboard; US-15 builds
+the real widgets).
+
+Through v4.9.15 this was a permanent placeholder shell: `main_window.py`
+constructed `DashboardView()` with no arguments at all, and Top Issues/
+Active Alerts always showed US-13's fixed `sample_data.py` numbers no
+matter what had actually been ingested -- the same gap US-09/US-10/US-11
+closed for Issues/Alert Center back in v4.8 (see `detection_service.py`),
+just never closed here.
+
+US-15's AC1 names five widgets (Section 5.5 of the original plan):
+volume over time, error rate trend, top issues, top sources, active
+alerts. This view now shows all five with real data once any exists,
+falling back to the same placeholder sample as before on a fresh install
+(matching every other view's "loads even with placeholder data" contract
+from US-13 AC2/US-15 test step 1).
+
+**Interpretation call (source doc's own Section 5.5 widget table isn't in
+this project -- see US-12 notes' "known gap" -- so this is a documented,
+defensible reading, not a verbatim spec):** "error rate trend" is charted
+as ERROR+FATAL record volume over time (same shape as "volume over time",
+just severity-filtered), not a percentage/ratio of errors to total
+volume. A ratio can mislead during quiet periods (10 errors out of 10
+total records reads as "100% error rate", technically true but not the
+"something's on fire" signal a ratio implies) -- a straight volume trend
+is unambiguous and matches how Alert Center's own spike detection (US-10)
+already thinks about "unusual ERROR/FATAL activity". Flagged here for Gal
+to weigh in on if a true ratio is what he actually wants.
+
+**Startup-freeze safety (the whole reason this docstring exists at this
+length):** every widget here reads real data via `search_service`/
+`detection_service` -- the exact same kind of synchronous SQL/clustering
+work that froze the whole app on Gal's real ~2.8M-record database back in
+v4.9.4/v4.9.5/v4.9.6 when it ran on the UI thread during startup. This
+view is NEVER constructed with real services directly inside
+`MainWindow.__init__()` -- see main_window.py's `_finish_lazy_construction()`/
+`_on_startup_detection_ready()`, which extend `StartupDetectionWorker` to
+also compute this view's four extra reads (top_sources, volume timestamps,
+error-volume timestamps) on the SAME background thread as Issues'/Alerts'
+own startup reads, then build the real DashboardView pre-seeded with all
+of it. `initial_ranked`/`initial_alerts`/`initial_top_sources`/
+`initial_volume`/`initial_error_volume` below are that seed -- consumed
+exactly once, mirroring IssuesView's/AlertsView's own `initial_ranked`/
+`initial_alerts` parameters (see their docstrings for the identical
+reasoning). Only the NON-lazy MainWindow path (tests; never production,
+which always uses `lazy=True` -- see main.py) constructs this view with
+real services directly in `__init__`, since tests use tiny in-memory
+databases where the synchronous read is instant.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Callable, List, Optional, Tuple
+
+from PySide6.QtCore import QEventLoop, Qt
+from PySide6.QtWidgets import QGroupBox, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget
+
+from logscan_desktop_app.app_logging import get_logger
+from logscan_desktop_app.dashboard_rebuild_worker import DashboardRebuildResult, DashboardRebuildWorker
+from logscan_desktop_app.detection_service import DetectionService
+from logscan_desktop_app.histogram_widget import HistogramWidget
+from logscan_desktop_app.ingested_store import IngestedStore
+from logscan_desktop_app.sample_data import ACTIVE_ALERTS, TOP_ISSUES
+from logscan_desktop_app.search_service import SearchService, compute_histogram
+from logscan_desktop_app.startup_detection_worker import DashboardStartupResult
+from logscan_desktop_app.widgets import make_badge_row
+
+logger = get_logger(__name__)
+
+# Detection-side truncation note text is duplicated (not imported) from
+# issues_view.py/alerts_view.py -- each view already keeps its own small
+# copy of this exact wording rather than a cross-view import (see
+# alerts_view.py's `_format_display_timestamp` docstring note on why);
+# same convention continued here.
+_TRUNCATED_NOTE = " (Based on the most recent records -- more records exist than could be scanned at once.)"
+
+# Navigation callback: (nav_key, explorer_filter_kwargs_or_None) -> None.
+# Wired up by MainWindow (see `_dashboard_navigate()`), so a click here can
+# both switch views AND, for Explorer, apply a specific filter -- see
+# ExplorerView.apply_external_filter()'s own docstring for the filter
+# dict's shape (severities/sources/since/until/query, all optional).
+NavigateCallback = Callable[[str, Optional[dict]], None]
+
+# Qt.ItemDataRole.UserRole -- stashing the real source path on each Top
+# Sources row (make_badge_row()'s own label text is the full path already,
+# but reading it back out of a QLabel inside a composite item widget is
+# fragile; storing it directly on the QListWidgetItem is not).
+_SOURCE_ITEM_ROLE = Qt.ItemDataRole.UserRole
+
+
+class DashboardView(QWidget):
+    """Placeholder mode (no detection_service, or nothing ingested yet):
+    the same fixed US-13 sample as always. Real mode: five live widgets
+    over whatever's actually been ingested, refreshed automatically on
+    every `IngestedStore.resultsChanged` (new file finishes storing),
+    same as Explorer/Issues/Alerts."""
+
+    def __init__(
+        self,
+        search_service: Optional[SearchService] = None,
+        detection_service: Optional[DetectionService] = None,
+        store: Optional[IngestedStore] = None,
+        parent: QWidget = None,
+        on_navigate: Optional[NavigateCallback] = None,
+        initial_ranked=None,
+        initial_alerts=None,
+        initial_top_sources: Optional[List[Tuple[str, int]]] = None,
+        initial_volume: Optional[Tuple[List[str], bool]] = None,
+        initial_error_volume: Optional[Tuple[List[str], bool]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("view-dashboard")
+        self._search_service = search_service
+        self._detection_service = detection_service
+        self._on_navigate = on_navigate
+        # Seeds consumed exactly once on the first real `_rebuild()` --
+        # see module docstring and IssuesView's `initial_ranked` for why.
+        self._seed_ranked = initial_ranked
+        self._seed_alerts = initial_alerts
+        self._seed_top_sources = initial_top_sources
+        self._seed_volume = initial_volume
+        self._seed_error_volume = initial_error_volume
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
+
+        self.title = QLabel("Overview Dashboard")
+        self.title.setObjectName("dashboard-title")
+        self.title.setProperty("viewTitle", True)
+        layout.addWidget(self.title)
+
+        self.subtitle = QLabel()
+        self.subtitle.setObjectName("dashboard-subtitle")
+        self.subtitle.setProperty("viewSubtitle", True)
+        self.subtitle.setWordWrap(True)
+        layout.addWidget(self.subtitle)
+
+        # ---- Volume over time ----
+        volume_box = QGroupBox("Volume Over Time")
+        volume_box.setObjectName("dashboard-volume")
+        volume_layout = QVBoxLayout(volume_box)
+        self.volume_histogram = HistogramWidget(testid_prefix="dashboard-volume")
+        self.volume_histogram.rangeSelected.connect(
+            lambda since, until: self._navigate("explorer", {"since": since, "until": until})
+        )
+        volume_layout.addWidget(self.volume_histogram)
+        self.volume_link_button = QPushButton("View in Log Explorer →")
+        self.volume_link_button.setObjectName("dashboard-volume-link")
+        self.volume_link_button.setProperty("stackToggle", True)
+        self.volume_link_button.clicked.connect(lambda: self._navigate("explorer", {"since": None, "until": None}))
+        volume_layout.addWidget(self.volume_link_button)
+        layout.addWidget(volume_box)
+
+        # ---- Error rate trend (see module docstring's "Interpretation
+        # call" -- ERROR+FATAL volume over time, not a ratio) ----
+        error_box = QGroupBox("Error Rate Trend (ERROR/FATAL volume)")
+        error_box.setObjectName("dashboard-error-rate")
+        error_layout = QVBoxLayout(error_box)
+        self.error_histogram = HistogramWidget(testid_prefix="dashboard-error-rate")
+        self.error_histogram.rangeSelected.connect(
+            lambda since, until: self._navigate(
+                "explorer", {"severities": ("ERROR", "FATAL"), "since": since, "until": until}
+            )
+        )
+        error_layout.addWidget(self.error_histogram)
+        self.error_link_button = QPushButton("View in Log Explorer →")
+        self.error_link_button.setObjectName("dashboard-error-rate-link")
+        self.error_link_button.setProperty("stackToggle", True)
+        self.error_link_button.clicked.connect(
+            lambda: self._navigate("explorer", {"severities": ("ERROR", "FATAL"), "since": None, "until": None})
+        )
+        error_layout.addWidget(self.error_link_button)
+        layout.addWidget(error_box)
+
+        # ---- Top issues (deep-links to Issues) ----
+        top_issues_box = QGroupBox("Top Issues")
+        top_issues_box.setObjectName("dashboard-top-issues")
+        top_issues_layout = QVBoxLayout(top_issues_box)
+        self.top_issues_list = QListWidget()
+        self.top_issues_list.setObjectName("dashboard-top-issues-list")
+        self.top_issues_list.itemClicked.connect(lambda _item: self._navigate("issues", None))
+        top_issues_layout.addWidget(self.top_issues_list)
+        layout.addWidget(top_issues_box)
+
+        # ---- Top sources (deep-links to Explorer, filtered to that one
+        # source -- AC1's own new widget, no placeholder precedent) ----
+        top_sources_box = QGroupBox("Top Sources")
+        top_sources_box.setObjectName("dashboard-top-sources")
+        top_sources_layout = QVBoxLayout(top_sources_box)
+        self.top_sources_list = QListWidget()
+        self.top_sources_list.setObjectName("dashboard-top-sources-list")
+        self.top_sources_list.itemClicked.connect(self._on_top_source_clicked)
+        top_sources_layout.addWidget(self.top_sources_list)
+        layout.addWidget(top_sources_box)
+
+        # ---- Active alerts (deep-links to Alert Center) ----
+        active_alerts_box = QGroupBox("Active Alerts")
+        active_alerts_box.setObjectName("dashboard-active-alerts")
+        active_alerts_layout = QVBoxLayout(active_alerts_box)
+        self.active_alerts_list = QListWidget()
+        self.active_alerts_list.setObjectName("dashboard-active-alerts-list")
+        self.active_alerts_list.itemClicked.connect(lambda _item: self._navigate("alerts", None))
+        active_alerts_layout.addWidget(self.active_alerts_list)
+        layout.addWidget(active_alerts_box)
+
+        layout.addStretch(1)
+
+        if store is not None:
+            store.resultsChanged.connect(self._rebuild)
+        self._rebuild()
+
+    # ---- navigation ----
+
+    def _navigate(self, nav_key: str, explorer_filter: Optional[dict]) -> None:
+        logger.info("Dashboard: navigating to %r (filter=%r)", nav_key, explorer_filter)
+        if self._on_navigate is not None:
+            self._on_navigate(nav_key, explorer_filter)
+
+    def _on_top_source_clicked(self, item: QListWidgetItem) -> None:
+        source = item.data(_SOURCE_ITEM_ROLE)
+        self._navigate("explorer", {"sources": {source}} if source else None)
+
+    # ---- rebuild ----
+
+    def _has_real_data(self) -> bool:
+        return (
+            self._search_service is not None
+            and self._detection_service is not None
+            and self._search_service.has_any_records()
+        )
+
+    def _rebuild(self) -> None:
+        if not self._has_real_data():
+            self._render_placeholder()
+            return
+
+        started = time.perf_counter()
+
+        # v4.9.21 (AC per Gal: "we need to find a solution for the long
+        # time waiting for db savings to finish till the UI return to be
+        # responsive" -- then, pointed directly at this view: "the
+        # rebuiled of the dsshboard_view takes a lot of time"). His real
+        # log showed `Dashboard: rebuilt in %.3fs` entries as high as
+        # 21.509s, once per ingested file, because all FIVE reads below
+        # used to run synchronously, back to back, on the UI thread. When
+        # at least one of them still needs a live read (i.e. this isn't a
+        # startup call being fully seeded), they're now fetched TOGETHER
+        # in one background-thread pass (`DashboardRebuildWorker`, which
+        # mirrors `StartupDetectionWorker`'s already-proven "one thread,
+        # one connection, several reads" bundling -- see that worker's own
+        # module docstring) instead of one query at a time on the UI
+        # thread. `_fetch_live_bundle()` blocks THIS method via a nested
+        # QEventLoop (same pattern as every other worker call site in this
+        # project -- Explorer's `_run_search_uninstrumented()`/
+        # `_context_lines_records()`), so Qt keeps processing paint/input
+        # events throughout and the window stays responsive for however
+        # long the real query takes.
+        need_live = (
+            self._seed_ranked is None
+            or self._seed_alerts is None
+            or self._seed_top_sources is None
+            or self._seed_volume is None
+            or self._seed_error_volume is None
+        )
+        live: Optional[DashboardRebuildResult] = None
+        if need_live:
+            live = self._fetch_live_bundle()
+            if live is None:
+                # Background computation failed (logged in
+                # _fetch_live_bundle()) -- leave whatever was already on
+                # screen rather than risk rendering a half-updated widget
+                # set built from a mix of stale seeds and nothing else.
+                return
+
+        if self._seed_ranked is not None:
+            ranked, ranked_truncated = self._seed_ranked
+            self._seed_ranked = None
+        else:
+            ranked, ranked_truncated = live.ranked
+
+        if self._seed_alerts is not None:
+            alerts, alerts_truncated = self._seed_alerts
+            self._seed_alerts = None
+        else:
+            alerts, alerts_truncated = live.alerts
+
+        if self._seed_top_sources is not None:
+            top_sources = self._seed_top_sources
+            self._seed_top_sources = None
+        else:
+            top_sources = live.dashboard.top_sources
+
+        if self._seed_volume is not None:
+            volume_timestamps, volume_truncated = self._seed_volume
+            self._seed_volume = None
+        else:
+            volume_timestamps, volume_truncated = live.dashboard.volume
+
+        if self._seed_error_volume is not None:
+            error_timestamps, error_truncated = self._seed_error_volume
+            self._seed_error_volume = None
+        else:
+            error_timestamps, error_truncated = live.dashboard.error_volume
+
+        truncated = ranked_truncated or alerts_truncated or volume_truncated or error_truncated
+        subtitle = (
+            "Real-time overview across every ingested record. Click a chart, issue, source, or "
+            "alert to jump to the underlying data in Log Explorer / Issues / Alert Center."
+        )
+        if truncated:
+            subtitle += _TRUNCATED_NOTE
+        self.subtitle.setText(subtitle)
+        self.title.setText("Overview Dashboard")
+
+        self.volume_histogram.set_buckets(compute_histogram([{"timestamp": t} for t in volume_timestamps]))
+        self.error_histogram.set_buckets(compute_histogram([{"timestamp": t} for t in error_timestamps]))
+
+        self.top_issues_list.clear()
+        for issue_score in ranked[:5]:
+            issue = issue_score.issue
+            label = issue.error_type or issue.sample_message or "(unrecognized format)"
+            item = QListWidgetItem()
+            row = make_badge_row(
+                issue.highest_severity or "UNKNOWN",
+                label,
+                meta=f"{issue.occurrence_count}x · score {issue_score.total:.0f}",
+            )
+            item.setSizeHint(row.sizeHint())
+            self.top_issues_list.addItem(item)
+            self.top_issues_list.setItemWidget(item, row)
+
+        self.top_sources_list.clear()
+        for source, count in top_sources:
+            item = QListWidgetItem()
+            item.setData(_SOURCE_ITEM_ROLE, source)
+            row = make_badge_row("INFO", source, meta=f"{count:,} record{'s' if count != 1 else ''}")
+            item.setSizeHint(row.sizeHint())
+            self.top_sources_list.addItem(item)
+            self.top_sources_list.setItemWidget(item, row)
+
+        self.active_alerts_list.clear()
+        for event in alerts[:5]:
+            item = QListWidgetItem()
+            description = f"Error volume spike — {event.group_key}"
+            row = make_badge_row("Triggered", description, meta=f"{event.current_count} errors")
+            item.setSizeHint(row.sizeHint())
+            self.active_alerts_list.addItem(item)
+            self.active_alerts_list.setItemWidget(item, row)
+
+        elapsed = time.perf_counter() - started
+        level = logger.warning if elapsed > 1.0 else logger.info
+        level("Dashboard: rebuilt in %.3fs (%d issues, %d sources, %d alerts, truncated=%s)",
+              elapsed, len(ranked), len(top_sources), len(alerts), truncated)
+
+    def _fetch_live_bundle(self) -> Optional[DashboardRebuildResult]:
+        # Same ":memory:" bypass every other worker call site in this
+        # project uses (Explorer's _run_search_uninstrumented()/
+        # _context_lines_records(), IssuesView's/AlertsView's own live
+        # fetch below) -- a worker thread opening its own connection to
+        # ":memory:" would see a separate, empty database. Production
+        # never hits this; only tests use ":memory:".
+        if self._search_service.db_path == ":memory:":
+            return DashboardRebuildResult(
+                ranked=self._detection_service.ranked_issues(),
+                alerts=self._detection_service.active_alerts(),
+                dashboard=DashboardStartupResult(
+                    top_sources=self._search_service.top_sources(),
+                    volume=self._search_service.timestamps_for_volume(),
+                    error_volume=self._search_service.timestamps_for_volume(severities=("ERROR", "FATAL")),
+                ),
+            )
+
+        worker = DashboardRebuildWorker(self._search_service.db_path, self)
+        outcome: dict = {}
+        loop = QEventLoop(self)
+
+        def _on_ok(result) -> None:
+            outcome["result"] = result
+            loop.quit()
+
+        def _on_error(message: str) -> None:
+            outcome["error"] = message
+            loop.quit()
+
+        worker.finished_ok.connect(_on_ok)
+        worker.error.connect(_on_error)
+        worker.start()
+        loop.exec()
+        # Same explicit-deleteLater()-after-wait() ordering as every other
+        # worker call site in this project -- see Explorer's
+        # _run_search_uninstrumented() v4.9.12 writeup for the exact
+        # crash this avoids.
+        worker.wait()
+        worker.deleteLater()
+
+        if "error" in outcome:
+            logger.warning(
+                "Dashboard: background rebuild failed unexpectedly (%s) -- leaving previous view unchanged",
+                outcome["error"],
+            )
+            return None
+        return outcome["result"]
+
+    def _render_placeholder(self) -> None:
+        self.title.setText("Overview Dashboard")
+        self.subtitle.setText(
+            "Placeholder shell (US-13). Real widgets -- volume over time, error-rate trend, top "
+            "sources -- fill in with real data (US-15) once at least one file has been added "
+            "(see Add Logs). Shown here is a sample only."
+        )
+        self.volume_histogram.set_buckets([])
+        self.error_histogram.set_buckets([])
+
+        self.top_issues_list.clear()
+        for issue in TOP_ISSUES:
+            item = QListWidgetItem()
+            row = make_badge_row(issue.severity, f"{issue.signature}", meta=f"{issue.occurrence_count}x")
+            item.setSizeHint(row.sizeHint())
+            self.top_issues_list.addItem(item)
+            self.top_issues_list.setItemWidget(item, row)
+
+        self.top_sources_list.clear()
+
+        self.active_alerts_list.clear()
+        for alert in ACTIVE_ALERTS:
+            item = QListWidgetItem()
+            row = make_badge_row(alert.status, alert.description)
+            item.setSizeHint(row.sizeHint())
+            self.active_alerts_list.addItem(item)
+            self.active_alerts_list.setItemWidget(item, row)

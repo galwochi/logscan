@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyInstaller / Inno Setup build output (US-20) -- these are BUILT by
+# CI (see .github/workflows/build-windows-installer.yml), never
+# committed. Keeping them out of the repo is what keeps every build
+# reproducible from source instead of silently drifting from a stale
+# committed binary.
+build/
+dist/
+installer_output/
+*.spec.bak
+
+# This project's own scratch/verification folders (never part of a
+# real delivery -- see README.md's version/delivery-discipline notes).
+tmp_doc_sync/
+tmp_verify/
+tmp_verify_*/
+tmp_build_*/
+
+# Editor/OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+_to_delete/

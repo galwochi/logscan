@@ -1,0 +1,85 @@
+# Builds LogScan's real Windows .exe and Inno Setup installer (US-20).
+#
+# Why this has to run on a Windows runner, not the usual Linux CI box:
+# PyInstaller builds for whatever OS it runs ON, not whatever OS you ask
+# for -- there's no cross-compiling a Windows .exe from Linux/macOS, and
+# Inno Setup's compiler (ISCC.exe) is itself a Windows-only tool. Both
+# steps below run on `windows-latest` for exactly this reason.
+#
+# Triggers:
+#   - Every push to main: builds and uploads the installer as a
+#     downloadable workflow artifact (Actions tab -> this run ->
+#     Artifacts), so any change can be test-installed without a formal
+#     release.
+#   - Pushing a version tag (v4.9.32, etc.): does the same build, AND
+#     publishes a GitHub Release with the installer attached -- the
+#     "real" distribution point for a version Gal is actually handing
+#     out / installing for real use.
+#   - Manual "Run workflow" button (workflow_dispatch) for an on-demand
+#     build without needing a new commit or tag at all.
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install app dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build with PyInstaller (--onedir, see packaging/logscan.spec)
+        run: pyinstaller packaging/logscan.spec
+
+      - name: Read LogScan's own version (single source of truth)
+        id: version
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -Path "logscan_desktop_app/__init__.py" -Pattern '__version__\s*=\s*"([^"]+)"'
+          $version = $versionLine.Matches[0].Groups[1].Value
+          if (-not $version) {
+            throw "Could not read __version__ from logscan_desktop_app/__init__.py"
+          }
+          echo "Detected LogScan version: $version"
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer with Inno Setup
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+            /DMyAppVersion="${{ steps.version.outputs.version }}" `
+            packaging\installer.iss
+
+      - name: Upload installer as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogScan-Setup-${{ steps.version.outputs.version }}
+          path: installer_output/*.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: installer_output/*.exe
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
