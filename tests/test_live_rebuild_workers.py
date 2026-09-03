@@ -60,6 +60,7 @@ Run with: python -m pytest tests/test_live_rebuild_workers.py -v
 
 from PySide6.QtCore import Qt
 
+from logscan_desktop_app import detection_service
 from logscan_desktop_app.main_window import MainWindow
 
 _SOURCE_ITEM_ROLE = Qt.ItemDataRole.UserRole
@@ -131,7 +132,15 @@ def test_explorer_source_list_updates_via_background_worker_on_real_db(qtbot, tm
 
 # ==== DashboardView: _rebuild() -> DashboardRebuildWorker ====
 
-def test_dashboard_widgets_update_via_background_worker_on_real_db(qtbot, tmp_path):
+def test_dashboard_widgets_update_via_background_worker_on_real_db(qtbot, tmp_path, monkeypatch):
+    # US-84 part 3 (2026-09-03): DetectionService's shared cross-thread
+    # cache now tolerates a small, recent row-count drift (see
+    # detection_service.py's DETECTION_CACHE_COUNT_TOLERANCE) -- zeroed
+    # out here so this test's real point (a SECOND file's real data
+    # actually reaches the UI, not a cached first-file result) isn't
+    # accidentally satisfied by "close enough" reuse over just a couple
+    # of records.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
     win = _real_window(tmp_path, qtbot)
     dashboard = win._views["dashboard"]
 
@@ -151,7 +160,12 @@ def test_dashboard_widgets_update_via_background_worker_on_real_db(qtbot, tmp_pa
 
 # ==== IssuesView: _rebuild() -> RankedIssuesWorker ====
 
-def test_issues_list_updates_via_background_worker_on_real_db(qtbot, tmp_path):
+def test_issues_list_updates_via_background_worker_on_real_db(qtbot, tmp_path, monkeypatch):
+    # US-84 part 3 (2026-09-03): same reasoning as the Dashboard test
+    # above -- zero out the shared cache's count tolerance so this test's
+    # real point (the second file's real data reaches the UI) isn't
+    # satisfied by "close enough" reuse over just a couple of records.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
     win = _real_window(tmp_path, qtbot)
     issues = win._views["issues"]
 

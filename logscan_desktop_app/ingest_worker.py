@@ -31,6 +31,7 @@ from PySide6.QtCore import QThread, Signal
 
 from logscan_desktop_app.app_logging import get_logger
 from logscan_desktop_app.ingest_pipeline import IngestResult, ingest_file
+from logscan_desktop_app.search_service import hash_file_contents
 
 logger = get_logger(__name__)
 
@@ -172,8 +173,36 @@ class IngestWorker(QThread):
             )
             self.cancelled.emit(self._path, result.total_count)
         else:
-            logger.info(
-                "Ingest finished: %s -- %d records in %.2fs (%d warnings)",
+            # 2026-08-23 (AC per Gal -- see search_service.hash_file_contents()'s
+            # docstring for the full root-cause writeup). Computed HERE,
+            # on this background thread, specifically so it never costs
+            # the UI thread anything: this is one more real sequential
+            # read of the whole file (on top of the read ingest_file()
+            # itself just did to parse it), so for a very large file it
+            # measurably adds to this worker's own run time -- but never
+            # blocks the app, and is what lets a FUTURE re-add of this
+            # exact file skip a full re-parse even if its mtime alone
+            # drifts (e.g. a cloud-sync touch) without its content
+            # actually changing. Skipped for a cancelled or errored result
+            # -- nothing worth fingerprinting either way, matching
+            # AddLogsView._finish_file()'s own "only record a fingerprint
+            # for a real, complete success" rule below.
+            if not result.error:
+                result.content_hash = hash_file_contents(self._path)
+            # Bumped INFO -> WARNING 2026-08-24, per Gal: "please add to
+            # app logs the total duration of every imported files with
+            # name and duration time". This exact information (filename +
+            # total duration) was already logged here -- the real gap was
+            # visibility: at INFO level it was easy to lose among the
+            # WARNING-level add_records/search timing lines Gal has been
+            # actively watching all session. WARNING here matches that
+            # visibility. Wording deliberately kept consistent with
+            # store_worker.py's equivalent completion line (same date) --
+            # both now read "Import finished: <path/filename> -- <count>
+            # records in <elapsed>s", the smaller file's line additionally
+            # noting it went through the direct (non-streaming) store path.
+            logger.warning(
+                "Import finished: %s -- %d records in %.2fs (%d warnings)",
                 self._path,
                 result.total_count,
                 elapsed,
@@ -188,20 +217,105 @@ class IngestWorker(QThread):
         used and closed entirely within this method -- never shared with
         the UI thread's own connection (same reasoning as StoreWorker's
         own, already-proven "fresh connection per background thread"
-        pattern; see store_worker.py's module docstring)."""
+        pattern; see store_worker.py's module docstring).
+
+        Resume support (2026-08-29, AC per Gal: "I think import storage
+        part is not working" -- see search_service.py's
+        resume_checkpoint()/record_resume_checkpoint() for the full
+        root-cause writeup): before reading a single byte, checks whether
+        a PREVIOUS, interrupted run of this exact file left a resume
+        checkpoint whose recorded (size, mtime) still exactly matches the
+        file's CURRENT os.stat() result -- if so, picks up reading from
+        that checkpoint's (byte_offset, line_number) instead of 0, so a
+        large file that was cancelled (or the app was closed) partway
+        through doesn't force a full, hours-long re-read of content
+        that's already safely stored. ANY difference at all in
+        (size, mtime) means the file changed since the checkpoint, so it
+        is discarded and a full reparse happens instead -- never trusted
+        against content it wasn't actually recorded against."""
         from logscan_desktop_app.search_service import SearchService
 
         service = SearchService(db_path=self._search_service_db_path)
         try:
+            start_byte_offset = 0
+            start_line_number = 0
+            # Stored by a PREVIOUS, interrupted run, before this call ever
+            # reads anything -- never mutated again after this point.
+            # `checkpoint_running_total` below (separate, mutable) is what
+            # actually gets persisted into each new checkpoint as THIS run
+            # progresses; keeping the two apart is what avoids double-
+            # counting this run's own records into result.total_count
+            # further down.
+            initial_resume_count = 0
+            try:
+                current_stat = os.stat(self._path)
+            except OSError:
+                current_stat = None
+
+            if current_stat is not None:
+                checkpoint = service.resume_checkpoint(self._path)
+                if checkpoint is not None:
+                    ckpt_size, ckpt_mtime, ckpt_byte_offset, ckpt_line_number, ckpt_stored_count = checkpoint
+                    if current_stat.st_size == ckpt_size and current_stat.st_mtime == ckpt_mtime:
+                        start_byte_offset = ckpt_byte_offset
+                        start_line_number = ckpt_line_number
+                        initial_resume_count = ckpt_stored_count
+                        logger.info(
+                            "Resuming previously-interrupted import: %s -- picking up at line %d "
+                            "(%d record(s) already stored from before, unchanged since then)",
+                            self._path,
+                            start_line_number,
+                            initial_resume_count,
+                        )
+                    else:
+                        # The file changed (or its previous checkpoint no
+                        # longer matches for some other reason) since this
+                        # checkpoint was recorded -- it must not be
+                        # trusted against different content, so it's
+                        # discarded here rather than left to linger
+                        # forever as a stale row nothing will ever use
+                        # again.
+                        service.clear_resume_checkpoint(self._path)
+
+            checkpoint_running_total = initial_resume_count
+
             def _on_chunk(chunk) -> None:
                 service.add_records(chunk)
+
+            def _on_checkpoint(byte_offset: int, line_number: int, stored_in_chunk: int) -> None:
+                if current_stat is None:
+                    return
+                nonlocal checkpoint_running_total
+                checkpoint_running_total += stored_in_chunk
+                service.record_resume_checkpoint(
+                    self._path,
+                    current_stat.st_size,
+                    current_stat.st_mtime,
+                    byte_offset,
+                    line_number,
+                    checkpoint_running_total,
+                )
 
             result = ingest_file(
                 self._path,
                 on_progress=lambda stage, count: self.progress.emit(stage, count),
                 should_cancel=lambda: self._cancel_requested,
                 on_chunk=_on_chunk,
+                on_checkpoint=_on_checkpoint,
+                start_byte_offset=start_byte_offset,
+                start_line_number=start_line_number,
             )
+            # This run's own result.total_count only ever reflects records
+            # processed in THIS call (ingest_pipeline.py always starts
+            # counting from 0) -- add back whatever a previous,
+            # interrupted run of this same file already stored (the
+            # UNMUTATED initial_resume_count, not checkpoint_running_total,
+            # which already includes this run's own additions and would
+            # double-count them here), so anything downstream that reports
+            # "N records" (the Recently Added list, this worker's own
+            # completion log line below) reflects the true total for this
+            # source, not just what this particular resumed call added.
+            result.total_count += initial_resume_count
             if not result.cancelled and not result.error:
                 # US-40 counterpart to ingest_file()'s own inline
                 # reference_file tagging (non-streaming path) -- see
@@ -209,6 +323,12 @@ class IngestWorker(QThread):
                 # to report sources back instead of tagging inline.
                 for source in result.reference_file_sources:
                     service.retag_source_as_reference_file(source)
+                # The file reached EOF cleanly -- the ordinary "already
+                # imported, skip entirely" fingerprint (recorded by
+                # add_logs_view._finish_file(), right after this) now
+                # fully covers it, so any resume checkpoint left over from
+                # an earlier interrupted attempt is no longer needed.
+                service.clear_resume_checkpoint(self._path)
             return result
         finally:
             service.close()

@@ -49,7 +49,14 @@ from PySide6.QtCore import QThread, Signal
 
 from logscan_desktop_app._vendored_anomaly import SpikeEvent
 from logscan_desktop_app._vendored_ranking import IssueScore
-from logscan_desktop_app._vendored_storage.schema import ensure_timestamp_index
+from logscan_desktop_app._vendored_storage.schema import (
+    ensure_own_log_index,
+    ensure_query_planner_stats,
+    ensure_reference_file_index,
+    ensure_source_timestamp_index,
+    ensure_timestamp_fallback_index,
+    ensure_timestamp_index,
+)
 from logscan_desktop_app.app_logging import get_logger
 from logscan_desktop_app.detection_service import DetectionService
 from logscan_desktop_app.search_service import SearchService
@@ -83,7 +90,20 @@ class DashboardRebuildWorker(QThread):
         started = time.perf_counter()
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False added 2026-08-24 (US-40 part 4) --
+            # same "opened-and-closed-every-UI-triggered-read" shape
+            # v4.9.68 fixed for search_worker.py/context_lines_worker.py/
+            # distinct_sources_worker.py/ranked_issues_worker.py, missed
+            # here at the time. This worker opens a brand-new connection
+            # every time Overview Dashboard is shown/refreshed -- exactly
+            # the pattern that produced a real, evidenced WAL-checkpoint
+            # collision for alert_action_worker.py's identical shape (see
+            # that file's own 2026-08-24 comment for the live logscan.log
+            # proof: a "connect: startup WAL checkpoint" from one of these
+            # ephemeral connections landing at the same moment as
+            # add_records()'s own post-insert checkpoint, producing a
+            # multi-second "busy -- retrying" storm).
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             # Cheap no-op after the very first build (see that function's
             # own docstring) -- kept here too since this worker, like
             # StartupDetectionWorker, is a background thread that reads by
@@ -91,6 +111,32 @@ class DashboardRebuildWorker(QThread):
             # doesn't need it, but a future caller relying on this index
             # existing shouldn't have to remember which worker builds it).
             ensure_timestamp_index(search_service.store.connection)
+            # v4.9.73: same "belt and suspenders" just-in-case placement as
+            # ensure_timestamp_index() right above -- see
+            # ensure_reference_file_index()'s own docstring for the full
+            # root cause/fix and its one disclosed, self-correcting gap.
+            ensure_reference_file_index(search_service.store.connection)
+            # US-77 (2026-09-02): same "belt and suspenders" just-in-case
+            # placement as ensure_reference_file_index() right above -- see
+            # ensure_timestamp_fallback_index()'s own docstring for the
+            # full root cause/fix.
+            ensure_timestamp_fallback_index(search_service.store.connection)
+            # US-81 (2026-09-02): same "belt and suspenders" just-in-case
+            # placement as ensure_timestamp_fallback_index() right above --
+            # see ensure_own_log_index()'s own docstring for the full root
+            # cause/fix.
+            ensure_own_log_index(search_service.store.connection)
+            # US-80 (2026-09-02): same "belt and suspenders" just-in-case
+            # placement as ensure_timestamp_fallback_index() right above --
+            # see ensure_source_timestamp_index()'s own docstring for the
+            # full root cause/fix (SearchService._per_source_bounded_search()).
+            ensure_source_timestamp_index(search_service.store.connection)
+            # 2026-08-25: same "belt and suspenders" just-in-case placement
+            # as the two calls above -- see ensure_query_planner_stats()'s
+            # own docstring for the full root cause/fix (a broad severity
+            # search taking 631.615s at ~11M records, which in turn stalled
+            # add_records()'s own WAL checkpoint for almost as long).
+            ensure_query_planner_stats(search_service.store.connection)
             detection_service = DetectionService(search_service)
             ranked_result = detection_service.ranked_issues()
             alerts_result = detection_service.active_alerts()

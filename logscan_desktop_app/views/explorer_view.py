@@ -91,6 +91,28 @@ logger = get_logger(__name__)
 # an unbounded QTableWidget is the same freeze risk v3.1 fixed).
 SEVERITY_OPTIONS = ["ERROR", "FATAL", "WARN", "INFO"]
 
+# US-79: severity rank for the Severity column's click-to-sort, LOW to HIGH.
+# Deliberately built from normalizer.py's real `Severity` enum order
+# (TRACE, DEBUG, INFO, WARN, ERROR, FATAL, UNKNOWN) -- NOT from
+# SEVERITY_OPTIONS above, which is only the severity-checkbox FILTER list
+# (a different UI purpose, a different subset, and not a real severity
+# ordering: it's ["ERROR", "FATAL", "WARN", "INFO"], FATAL after ERROR).
+# UNKNOWN and "N/A" (the reference_file/non-log-line UI-only label -- see
+# _row_from_record()'s own comment) both rank last: neither is a real,
+# known severity, so ascending puts them after every real one and
+# descending puts them first, either way grouped together rather than
+# scattered by an arbitrary string sort.
+_SEVERITY_SORT_RANK = {
+    "TRACE": 0,
+    "DEBUG": 1,
+    "INFO": 2,
+    "WARN": 3,
+    "ERROR": 4,
+    "FATAL": 5,
+    "UNKNOWN": 6,
+    "N/A": 6,
+}
+
 _TIME_PRESETS = ["All time", "Last 1 hour", "Last 24 hours", "Last 7 days", "Custom"]
 _HISTOGRAM_BUCKETS = 40
 
@@ -362,16 +384,29 @@ class ExplorerView(QWidget):
         self._tag_checks: Dict[str, QCheckBox] = {}
         self._known_sources: List[str] = []
         self._suppress_filter_signals = False
-        # v4.9.10: guards SearchWorker re-entrancy -- see
-        # _run_search_uninstrumented()'s docstring for the full mechanism
-        # (a nested QEventLoop keeps the window responsive during a slow
-        # search, which means a NEW filter trigger can now genuinely fire
-        # while one is still in flight, unlike the old fully-blocking
-        # version). `_search_pending_rerun` coalesces any triggers that
+        # v4.9.10: guards SearchWorker re-entrancy -- see `_run_search()`/
+        # `_start_search()`'s own docstrings for the full mechanism (the
+        # search now runs genuinely asynchronously -- v4.9.116 -- so a NEW
+        # filter trigger can fire at any point while one is still in
+        # flight). `_search_pending_rerun` coalesces any triggers that
         # land mid-search into exactly one follow-up run with the latest
-        # filter state, rather than piling up threads.
+        # filter state, rather than starting overlapping SearchWorkers.
         self._search_in_flight = False
         self._search_pending_rerun = False
+        self._search_started_at: float = 0.0
+        # v4.9.116: live reference to the in-flight SearchWorker, if any --
+        # see `_start_search()`'s own comment.
+        self._current_search_worker = None
+        # US-84 (2026-09-03, real evidence -- see _rebuild_sources()'s own
+        # updated docstring for the full root-cause writeup): same
+        # reentrancy-guard pair as `_search_in_flight`/
+        # `_search_pending_rerun` just above (and AlertsView's/
+        # DashboardView's/IssuesView's identical conversions) -- this
+        # method was NOT part of the v4.9.116 pass and still used the
+        # older blocking-nested-QEventLoop shape until now.
+        self._sources_rebuilding = False
+        self._sources_rebuild_pending = False
+        self._current_distinct_sources_worker = None
         # v4.9.15: guards _render_detail() re-entrancy -- AC per Gal:
         # "UI stall again" (a logscan.log showing SEVEN overlapping
         # context_lines() calls piling up within the same second, each
@@ -400,6 +435,41 @@ class ExplorerView(QWidget):
         # abandon itself instead of corrupting the newer render -- see
         # _render_detail() below.
         self._detail_render_generation = 0
+        # 2026-08-29 (AC per Gal, real logscan.log: a rapid burst of row
+        # clicks during heavy concurrent DB contention produced SEVEN
+        # separate "_on_row_clicked: full click->detail cycle" lines,
+        # 32-51s EACH, all finishing within the same second): v4.9.15's
+        # `_detail_render_generation` guard above only fixed CORRECTNESS
+        # (a stale render can no longer corrupt a newer one) -- it never
+        # stopped every single click from starting its own brand-new
+        # ContextLinesWorker + its own new database connection, even ones
+        # superseded before their query ever ran. `_context_lookup_in_flight`
+        # / `_pending_detail_row` fix the COST side: while one lookup is
+        # already running, a newer click no longer starts a second one --
+        # it just records itself as the row to show once the current
+        # lookup finishes (see _render_detail()'s own comment below for the
+        # full mechanism). A burst of N rapid clicks now costs at most two
+        # real lookups (whichever was already running, plus one more for
+        # wherever the burst settled) instead of N.
+        self._context_lookup_in_flight = False
+        self._pending_detail_row: Optional[_DisplayRow] = None
+        # US-79 (2026-09-02), AC per Gal: "Please open US to add support in
+        # sorting per any log lines tabs such as time/source/name etc. in
+        # log explorer section", then, resolving the client-vs-server
+        # design question raised in that US's notes: "re sort of the same
+        # page not rerun the query". So this sorts only the page of rows
+        # already fetched into self._rows -- it never re-runs SearchService
+        # with a different ORDER BY (there is no sort-parameter plumbing in
+        # search_service.py at all; every query path there uses one of a
+        # handful of hardcoded `ORDER BY ... DESC` clauses -- adding
+        # per-column server-side sort would mean new indexes per sortable
+        # column, the same full-table-scan freeze risk this app has
+        # repeatedly hit and fixed before, e.g. the NO-FILTER FIX and
+        # COUNT(*) OVER() work). None = no column sorted yet (natural
+        # result order, i.e. whatever SearchService returned -- newest
+        # first per its own ORDER BY).
+        self._sort_column: Optional[int] = None
+        self._sort_ascending: bool = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -478,6 +548,20 @@ class ExplorerView(QWidget):
         self.results_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.results_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.results_table.cellClicked.connect(self._on_row_clicked)
+        # US-79: click-to-sort headers. Deliberately NOT
+        # setSortingEnabled(True) -- that hands sorting over to Qt's own
+        # QTableWidgetItem::operator< (plain string/text comparison per
+        # cell), which would sort Severity alphabetically (ERROR before
+        # FATAL before INFO...) rather than by real severity rank, and
+        # would fight with this table's own full-teardown _populate_table()
+        # rebuild on every search. Instead: sectionClicked drives our own
+        # _on_header_clicked() -> _apply_sort() (see __init__'s
+        # self._sort_column comment), and setSortIndicatorShown/
+        # setSortIndicator below draw the arrow glyph purely visually.
+        header = self.results_table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.sectionClicked.connect(self._on_header_clicked)
 
         results_column = QVBoxLayout()
         results_column.setSpacing(8)
@@ -628,7 +712,43 @@ class ExplorerView(QWidget):
 
         self._filter_panel_collapsed = False
         self.filter_panel_content = self._build_filter_panel_content()
-        panel_layout.addWidget(self.filter_panel_content)
+
+        # self.filter_panel_scroll -- 2026-08-23 (AC per Gal: "please fix
+        # the expand of record details window", clarified via follow-up
+        # questions to mean: "the separator [between the results table and
+        # the Record detail panel] -- nothing happens when I drag it").
+        # Root-caused by measuring actual Qt size hints, not by guessing:
+        # filter_panel_content (Severity + Source + all 7 Tag checkboxes +
+        # Time range, all expanded, none scrollable) had grown to ~700px of
+        # real minimum height. Because content_row (Filters beside the
+        # results table) lives INSIDE the splitter's first pane
+        # (results_container), that ~700px became part of
+        # results_container's own minimumSizeHint -- and since
+        # _explorer_splitter.setChildrenCollapsible(False) forbids
+        # shrinking either pane below its minimum, once that minimum met
+        # or exceeded the splitter's total available height there was NO
+        # slack left to redistribute: dragging the handle to any position
+        # produced the exact same sizes every time (verified directly --
+        # results_container's minimumSizeHint was 723px against a 703px
+        # splitter, so both panes were pinned to their bare minimums and
+        # every moveSplitter() call was a no-op). This is the same class
+        # of bug detail_content/detail_scroll (below) was already fixed for
+        # on 2026-08-13 ("Surrounding log context" forcing everything else
+        # off-screen) -- same fix here: wrap filter_panel_content in its
+        # own QScrollArea so it can be given LESS than its full natural
+        # height by the splitter (reachable via internal scrolling)
+        # instead of demanding a giant reserved minimum no matter what.
+        # Confirmed this actually restores real drag response: after this
+        # wrap, results_container's minimumSizeHint dropped from 723px to
+        # 220px, and moveSplitter() to different positions produced
+        # correctly different, proportional sizes instead of the same
+        # frozen pair every time.
+        self.filter_panel_scroll = QScrollArea()
+        self.filter_panel_scroll.setObjectName("explorer-filter-scroll")
+        self.filter_panel_scroll.setWidgetResizable(True)
+        self.filter_panel_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.filter_panel_scroll.setWidget(self.filter_panel_content)
+        panel_layout.addWidget(self.filter_panel_scroll)
 
         return panel
 
@@ -701,6 +821,7 @@ class ExplorerView(QWidget):
             "timestamp_from_filename": "Date derived from filename",
             "blank_line": "Blank source line (hidden by default)",
             "no_native_severity": "No native severity in source format (hidden by default)",
+            "own_log": "LogScan's own log (hidden by default)",
         }
         for tag in KNOWN_TAGS:
             box = QCheckBox(tag_labels.get(tag, tag))
@@ -759,61 +880,113 @@ class ExplorerView(QWidget):
         (v4.9.8), and Gal's own real log showed it taking up to 20.283s
         against his large database, on the UI thread, every time this
         method ran -- called from `_rebuild()` on every
-        `IngestedStore.resultsChanged`. Backgrounded the same way
-        `context_lines()`/`search()` already are (see
-        `_context_lines_records()`/`_run_search_uninstrumented()` for the
-        identical pattern this mirrors): own connection on a
-        `DistinctSourcesWorker` background thread, consumed here via a
-        nested `QEventLoop` so this method still doesn't return until the
-        real list is in hand (every existing caller's contract), while
-        Qt keeps processing paint/input events throughout so the window
-        stays responsive for however long the query takes."""
-        sources = self._fetch_distinct_sources()
-        if sources is None or sources == self._known_sources:
+        `IngestedStore.resultsChanged`.
+
+        US-84 (2026-09-03, real evidence, per Gal: three routine-
+        monitoring py-spy dumps he sent unprompted). Through v4.9.128 this
+        blocked via a nested `QEventLoop` (`_fetch_distinct_sources()`
+        below) -- which does keep Qt processing paint/input events, but a
+        nested loop pumping events also lets a QUEUED "next file finished
+        ingesting" signal get processed WHILE this method is still waiting
+        on its own worker, reentering `_rebuild()` -> `_rebuild_sources()`
+        from inside that same nested loop. A live py-spy dump caught
+        exactly this shape stacked across Dashboard/Explorer/Issues (see
+        claude/us-84-dashboard-rebuild-slowness-notes.md). This exact
+        class of bug, and this exact fix, already has a precedent in this
+        file: `_run_search()`/`_start_search()` (v4.9.116, whose own
+        comment discloses a real py-spy dump once caught SIX nested search
+        QEventLoops stacked this same way) -- this method was the one
+        method NOT part of that pass, called out explicitly in its own
+        pre-US-84 docstring as still using the older blocking shape.
+        Converted now, following the identical pattern:
+        `self._sources_rebuilding`/`self._sources_rebuild_pending` guard
+        against a second worker ever starting while one is already in
+        flight, coalescing any trigger that lands in the meantime into
+        exactly one follow-up rebuild once the in-flight one finishes.
+
+        Unlike `_run_search()`, `_rebuild()` needs the fresh source list
+        BEFORE it can meaningfully run a search against it (a newly-
+        discovered source must already be selected by the time
+        `_run_search()` reads `self._selected_sources`) -- so this method
+        itself now calls `_run_search()` from its own completion path
+        (`_finish_rebuild_sources()`) once the fetch lands, rather than
+        `_rebuild()` calling both in sequence and relying on the first one
+        blocking until done. `_run_search()` is itself already async
+        (v4.9.116) and self-guarded, so calling it from here, however many
+        times a burst of `_rebuild_sources()` calls ends up doing so, is
+        safe and correctly coalesced by its own `_search_in_flight`/
+        `_search_pending_rerun` guard."""
+        if self._sources_rebuilding:
+            self._sources_rebuild_pending = True
             return
-        newly_discovered = set(sources) - set(self._known_sources)
-        self._known_sources = sources
-        self._selected_sources |= newly_discovered
-        self._selected_sources &= set(sources)
-        self._update_source_summary()
+        self._sources_rebuilding = True
+        self._start_fetch_distinct_sources()
 
-    def _fetch_distinct_sources(self) -> Optional[List[str]]:
-        # Same ":memory:" bypass as _run_search_uninstrumented()/
-        # _context_lines_records() -- a worker thread opening its own
-        # connection to ":memory:" would see a separate, empty database.
-        # Production never hits this; only tests use ":memory:".
+    def _start_fetch_distinct_sources(self) -> None:
+        # Same ":memory:" bypass as _start_search()/_context_lines_records()
+        # -- a worker thread opening its own connection to ":memory:"
+        # would see a separate, empty database. Production never hits
+        # this; only tests use ":memory:". Still synchronous by design (no
+        # thread involved at all), but now also routes through
+        # `_finish_rebuild_sources()` like every other exit.
         if self._search_service.db_path == ":memory:":
-            return self._search_service.distinct_sources()
+            sources = self._search_service.distinct_sources()
+            self._finish_rebuild_sources(sources, fetch_failed=False)
+            return
 
+        # US-84 (2026-09-03): genuinely non-blocking now, same conversion
+        # as this file's own `_start_search()` -- the worker is started
+        # and this method returns immediately; `_on_ok`/`_on_error` below
+        # (connected to the worker's signals) are what actually finish the
+        # rebuild, whenever the background thread gets there, via
+        # `_finish_rebuild_sources()`.
         worker = DistinctSourcesWorker(self._search_service.db_path, self)
-        outcome: Dict[str, object] = {}
-        loop = QEventLoop(self)
 
         def _on_ok(sources) -> None:
-            outcome["sources"] = sources
-            loop.quit()
+            self._finish_rebuild_sources(sources, fetch_failed=False)
 
         def _on_error(message: str) -> None:
-            outcome["error"] = message
-            loop.quit()
+            logger.warning(
+                "_rebuild_sources: background lookup failed unexpectedly (%s) -- keeping previous source list",
+                message,
+            )
+            self._finish_rebuild_sources(None, fetch_failed=True)
 
         worker.finished_ok.connect(_on_ok)
         worker.error.connect(_on_error)
+        # Same "fire and forget" QThread shape as this file's own
+        # _start_search() -- nothing after start() below ever touches
+        # `worker` again, so `finished -> deleteLater()` is safe here too.
+        worker.finished.connect(worker.deleteLater)
+        self._current_distinct_sources_worker = worker
         worker.start()
-        loop.exec()
-        # Same explicit-deleteLater()-after-wait() ordering as every other
-        # worker call site in this view -- see _run_search_uninstrumented()'s
-        # v4.9.12 writeup for the exact crash this avoids.
-        worker.wait()
-        worker.deleteLater()
 
-        if "error" in outcome:
-            logger.warning(
-                "_fetch_distinct_sources: background lookup failed unexpectedly (%s) -- keeping previous source list",
-                outcome["error"],
-            )
-            return None
-        return outcome["sources"]
+    def _finish_rebuild_sources(self, sources: Optional[List[str]], fetch_failed: bool) -> None:
+        """Shared completion path for every `_rebuild_sources()` exit --
+        the `:memory:` synchronous test path and every real-worker outcome
+        (success/failure) funnel through here exactly once. Applies the
+        fresh source list (if any), always runs `_run_search()` afterward
+        (matching `_rebuild()`'s old unconditional "sources, then search"
+        sequencing), then loops back into another `_rebuild_sources()` if
+        a new trigger landed while this one was still in flight -- the
+        same "latest data always wins, never stacks" contract this
+        project's other converted rebuilds already provide, now trivial
+        since `_rebuild_sources()` always returns immediately: there is no
+        stack frame for a follow-up call to pile onto."""
+        self._sources_rebuilding = False
+
+        if not fetch_failed and sources is not None and sources != self._known_sources:
+            newly_discovered = set(sources) - set(self._known_sources)
+            self._known_sources = sources
+            self._selected_sources |= newly_discovered
+            self._selected_sources &= set(sources)
+            self._update_source_summary()
+
+        self._run_search()
+
+        if self._sources_rebuild_pending:
+            self._sources_rebuild_pending = False
+            self._rebuild_sources()
 
     def _update_source_summary(self) -> None:
         total = len(self._known_sources)
@@ -929,8 +1102,14 @@ class ExplorerView(QWidget):
         )
         self.search_box.setEnabled(True)
         self.filter_panel.setVisible(True)
+        # US-84 (2026-09-03): `_rebuild_sources()` now runs `_run_search()`
+        # itself, from its own completion path, once the fresh source list
+        # is actually in hand (see that method's own docstring for why a
+        # direct second call here would run a search against a possibly-
+        # stale source list) -- it is no longer safe or correct to call
+        # both in sequence here the way the old, blocking `_rebuild_sources()`
+        # allowed.
         self._rebuild_sources()
-        self._run_search()
 
     # ---- filters -> search() -> table + histogram, all from one place,
     # so they can never fall out of sync with each other (AC1) ----
@@ -952,15 +1131,53 @@ class ExplorerView(QWidget):
         logger.info("Filter changed: %s %r -> %s", kind, key, "checked" if checked else "unchecked")
 
     def _run_search(self) -> None:
+        # v4.9.116 (2026-08-31, US-73 part 1 -- "make the UI responsive
+        # anytime, no relation to backend actions"): this method used to
+        # BLOCK until the search actually finished, via a nested
+        # QEventLoop inside `_run_search_uninstrumented()` (kept the
+        # window responsive to paint/input events, but the calling code
+        # path -- and every test -- still waited synchronously for real
+        # results before moving on). That in turn needed the "loop, not
+        # recursion" rewrite below (2026-08-25, US-40 part 6) to stop a
+        # burst of filter changes from stacking multiple live nested
+        # QEventLoops on top of each other (a real py-spy dump once caught
+        # SIX). Both of those were fixes to problems this design created
+        # in the first place.
+        #
+        # This is now genuinely non-blocking: `_run_search()` starts the
+        # search (or, for the "nothing selected"/`:memory:` cases, finishes
+        # it outright -- see `_start_search()`) and returns immediately,
+        # every time. There is no stack to grow anymore, so the old
+        # explicit loop is gone -- `_search_in_flight`/`_search_pending_
+        # rerun` still do exactly the same job they always did (coalesce
+        # any trigger that lands while a search is already running into
+        # exactly one follow-up run with the latest filter state), they
+        # just hand off to `_finish_search()` instead of an inline retry
+        # loop. See that method's own docstring.
         if self._suppress_filter_signals or not self._search_service.has_any_records():
             return
 
-        # v4.9.10: a search already in flight (see
-        # _run_search_uninstrumented()) means the UI thread is currently
-        # inside a nested event loop further up the call stack -- don't
-        # start a second SearchWorker on top of it, just remember to
-        # re-run once the in-flight one finishes, so the latest filter
-        # state always wins without piling up threads.
+        # v4.9.116 (US-73 part 1) correctness fix: `_detail_render_generation`
+        # used to only get bumped once `_populate_table()` actually ran (see
+        # that method's own 2026-08-21 writeup) -- fine while `_run_search()`
+        # itself blocked synchronously until results landed, since that
+        # guaranteed any re-filter triggered from inside a context-lines
+        # lookup's nested QEventLoop (see `_context_lines_records()`) fully
+        # finished, generation bump included, before that lookup's own
+        # nested loop could resume and let the stale render check run. Now
+        # that a search is genuinely async (starts and returns immediately),
+        # that ordering is no longer guaranteed -- a context-lines lookup
+        # can finish, and its stale-render check can run, BEFORE the search
+        # it raced against ever reaches `_populate_table()`. Bumping here,
+        # the instant a new filter/search cycle is triggered (whether it
+        # starts immediately or only lands once the current one finishes,
+        # via `_search_pending_rerun`), makes any in-flight render stale
+        # from the moment the user's intent changed, not from whenever the
+        # new results happen to land -- closing that race regardless of
+        # which finishes first.
+        self._detail_render_generation += 1
+        self._pending_detail_row = None
+
         if self._search_in_flight:
             self._search_pending_rerun = True
             return
@@ -969,39 +1186,56 @@ class ExplorerView(QWidget):
         # responding" -- a screenshot of Log Explorer frozen over a
         # 155,017-record file, right after add_records() was already
         # fixed). search_service.search() logs its own SQL-only timing;
-        # this wraps the WHOLE method (search + table + histogram) so
+        # this wraps the WHOLE cycle (search + table + histogram) so
         # logscan.log shows the full picture if this happens again.
-        # Still accurate after v4.9.10's background-threading -- the
-        # nested QEventLoop inside _run_search_uninstrumented() means this
-        # method still doesn't return until real results (or an error)
-        # are in hand, same contract as before.
-        started = time.perf_counter()
+        # `_search_started_at` is read back out in `_finish_search()`,
+        # whichever exit path gets there and however long it takes to
+        # arrive -- this is now real wall-clock time from trigger to
+        # completion, not blocked-thread time, but numerically the same
+        # thing this was already measuring.
         self._search_in_flight = True
-        try:
-            self._run_search_uninstrumented()
-        finally:
-            self._search_in_flight = False
-            elapsed = time.perf_counter() - started
-            level = logger.warning if elapsed > 1.0 else logger.info
-            level("_run_search: full filter->search->render cycle took %.3fs", elapsed)
+        self._search_started_at = time.perf_counter()
+        self._start_search()
 
+    def _finish_search(self) -> None:
+        """Shared completion path for every `_start_search()` exit --
+        the empty-severities/empty-sources early returns, the `:memory:`
+        synchronous test path, and every real-worker outcome (success/
+        query-error/error) all funnel through here exactly once. Clears
+        `_search_in_flight`, logs the full cycle duration, and loops back
+        into another `_run_search()` if a new trigger landed while this
+        one was still in flight -- the same "latest filter state always
+        wins, never stacks" contract `_run_search()`'s old inline retry
+        loop used to provide, now trivial since `_run_search()` always
+        returns immediately: there is no stack frame for a follow-up call
+        to pile onto."""
+        self._search_in_flight = False
+        elapsed = time.perf_counter() - self._search_started_at
+        level = logger.warning if elapsed > 1.0 else logger.info
+        level("_run_search: full filter->search->render cycle took %.3fs", elapsed)
         if self._search_pending_rerun:
             self._search_pending_rerun = False
             self._run_search()
 
-    def _run_search_uninstrumented(self) -> None:
+    def _start_search(self) -> None:
         checked_severities = self._checked(self._severity_checks)
         checked_sources = list(self._selected_sources)
         checked_tags = self._checked(self._tag_checks)
 
         # A group with items but nothing checked/selected means "match
         # nothing", not "no filter" -- see module docstring's
-        # filter-semantics note.
+        # filter-semantics note. Both branches finish synchronously (no
+        # SQL involved at all), but still route through _finish_search()
+        # -- the shared completion path -- rather than a bare `return`,
+        # so the in-flight/pending-rerun bookkeeping and timing log stay
+        # correct no matter which exit this call takes.
         if self._severity_checks and not checked_severities:
             self._show_results([], 0)
+            self._finish_search()
             return
         if self._known_sources and not checked_sources:
             self._show_results([], 0)
+            self._finish_search()
             return
 
         severities = checked_severities if len(checked_severities) < len(self._severity_checks) else None
@@ -1016,17 +1250,16 @@ class ExplorerView(QWidget):
         # Gal's own logscan.log confirmed this exactly: every search logged
         # after checking multiple tag boxes showed `tag=None`.
         #
-        # Unlike `severities`/`sources` just above, this does NOT collapse
-        # "every box checked" down to None. Severity/source are mandatory,
-        # single-valued fields -- every record has exactly one of each, so
-        # checking every box really does mean "match everything", same as
-        # no filter. Tags are optional, multi-valued markers -- a record
-        # can carry zero tags -- so "every tag box checked" means "show
-        # records carrying ANY known tag" (still excludes untagged, normal
-        # records), which is a real, narrower filter than "no filter at
-        # all". search_service.py's SearchService.search() docstring has
-        # the full writeup; it now takes `tags` (plural, true OR across
-        # whatever's checked) instead of the old single `tag`.
+        # This view just passes every checked tag straight through --
+        # search_service.py's SearchService.search()/`_search()` is what
+        # decides what "some checked" vs "every checked" actually means
+        # (a real OR-narrow for a partial selection; "no filter at all,
+        # same as unchecked" once every known tag is checked -- see that
+        # module's docstring for the full v4.9.61 writeup on why "every
+        # box checked" ended up matching severities/sources' own
+        # convention after all, despite an initial attempt to treat tags
+        # differently). It now takes `tags` (plural, OR across whatever's
+        # checked) instead of the old single `tag`.
 
         self.query_error_label.setVisible(False)
 
@@ -1051,16 +1284,19 @@ class ExplorerView(QWidget):
         # v4.9.10 (AC per Gal: "still stall several seconds" -- root-caused
         # via v4.9.8's own diagnostic logging to a broad filtered query
         # ("error or skybox") taking 5.6-12+ seconds, entirely on the UI
-        # thread). The actual SQL now runs on SearchWorker's own background
-        # thread/connection (see search_worker.py); THIS method still
-        # blocks until it's done, via a nested QEventLoop, rather than
-        # returning immediately and wiring up an async callback --
-        # deliberately, so `_run_search()`'s existing "doesn't return until
-        # results are ready" contract (every existing test already depends
-        # on this) stays intact. The nested loop is what actually fixes the
-        # freeze: Qt keeps processing paint/input events while it runs, so
-        # the window stays responsive for the search's whole duration
-        # instead of showing "(Not Responding)".
+        # thread). The actual SQL runs on SearchWorker's own background
+        # thread/connection (see search_worker.py).
+        #
+        # v4.9.116 (2026-08-31, US-73 part 1): this used to wait for that
+        # worker via a nested QEventLoop -- kept the window responsive to
+        # paint/input events, but this method itself, and every caller,
+        # still didn't return until real results (or an error) were in
+        # hand. Per Gal: "we just need to make the UI responsive anytime
+        # with no relation to backend actions" -- genuinely non-blocking
+        # now: the worker is started and this method returns immediately;
+        # `_on_ok`/`_on_query_error`/`_on_error` below (connected to the
+        # worker's signals) are what actually finish the search, whenever
+        # the background thread gets there, via `_finish_search()`.
         params = dict(
             query_text=self.search_box.text(),
             severities=severities,
@@ -1080,6 +1316,9 @@ class ExplorerView(QWidget):
             # isolation), so this path exists purely to keep those exact,
             # already-passing, synchronous tests correct -- there's no
             # real freeze to fix for an in-memory test database anyway.
+            # Still synchronous by design (no thread involved at all), but
+            # now also routes through _finish_search() like every other
+            # exit, rather than returning directly.
             try:
                 result = self._search_service.search(**params)
             except QueryError as exc:
@@ -1091,70 +1330,29 @@ class ExplorerView(QWidget):
                 # this real error -- AC3 requires the two stay visually
                 # distinct, not conflated.
                 self.match_count_label.setVisible(False)
+                self._finish_search()
                 return
             self._show_results(result.records, result.total_matches, result.hidden_by_default_count)
+            self._finish_search()
             return
 
         worker = SearchWorker(self._search_service.db_path, params, self)
-        outcome: Dict[str, object] = {}
-        loop = QEventLoop(self)
 
         def _on_ok(result) -> None:
-            outcome["result"] = result
-            loop.quit()
+            self._show_results(result.records, result.total_matches, result.hidden_by_default_count)
+            self._finish_search()
 
         def _on_query_error(message: str) -> None:
-            outcome["query_error"] = message
-            loop.quit()
-
-        def _on_error(message: str) -> None:
-            outcome["error"] = message
-            loop.quit()
-
-        worker.finished_ok.connect(_on_ok)
-        worker.query_error.connect(_on_query_error)
-        worker.error.connect(_on_error)
-        worker.start()
-        loop.exec()
-        # v4.9.12 fix for the "search stall" bug (AC per Gal: screenshots
-        # showing Log Explorer stuck reading "Searching..." forever, plus
-        # his own logscan.log/PyCharm debugger session both pointing at
-        # this exact line): the OLD code connected `worker.finished`
-        # (QThread's own signal, emitted right after run() returns) to
-        # `worker.deleteLater()` BEFORE this wait() call below. deleteLater()
-        # schedules a DEFERRED delete -- Qt is free to actually run it during
-        # ANY event-loop processing that happens afterward, including the
-        # nested QEventLoop.exec() call right above this comment, especially
-        # when it's kept spinning a while by other threads' signal traffic
-        # (IngestWorker/StoreWorker are usually also busy during a real
-        # session). When that deletion got processed before this method
-        # reached `worker.wait()`, the C++ QThread object was already gone,
-        # and PySide raised `RuntimeError: libshiboken: Internal C++ object
-        # (SearchWorker) already deleted` right here -- an uncaught exception
-        # that aborted this method before it ever reached _show_results(),
-        # which is the ONLY place that replaces the "Searching..." label
-        # with a real result. That's exactly why it looked "stuck": the
-        # label's last write was "Searching...", forever, because the method
-        # that would have overwritten it crashed first. Confirmed against a
-        # minimal standalone repro (same finished->deleteLater pattern, same
-        # nested-loop-then-wait() shape): reproduces this exact RuntimeError
-        # on demand. Fix: never let deleteLater() auto-fire from a signal
-        # while something later in this same method still needs the object
-        # -- call it ourselves, explicitly, only once wait() has already
-        # returned and nothing below touches `worker` again.
-        worker.wait()
-        worker.deleteLater()
-
-        if "query_error" in outcome:
-            self.query_error_label.setText(outcome["query_error"])
+            self.query_error_label.setText(message)
             self.query_error_label.setVisible(True)
             self._show_results([], 0)
             # Same US-36 override as the ":memory:" branch above -- keep
             # the error message and the count label from both being shown
             # at once (AC3).
             self.match_count_label.setVisible(False)
-            return
-        if "error" in outcome:
+            self._finish_search()
+
+        def _on_error(message: str) -> None:
             # Visible on-screen now (v4.9.11), not just a warning buried in
             # logscan.log -- AC per Gal: "there is delay in log explorer
             # while waiting for search results", investigated against a
@@ -1168,22 +1366,51 @@ class ExplorerView(QWidget):
             # "the search itself broke." This message makes that
             # distinction visible even though the underlying busy_timeout
             # fix should make this path rare going forward.
-            logger.warning("_run_search: background search failed unexpectedly (%s) -- showing no results", outcome["error"])
+            logger.warning("_run_search: background search failed unexpectedly (%s) -- showing no results", message)
             self.query_error_label.setText(
-                f"Search couldn't complete and was not able to show results -- try again. (details: {outcome['error']})"
+                f"Search couldn't complete and was not able to show results -- try again. (details: {message})"
             )
             self.query_error_label.setVisible(True)
             self._show_results([], 0)
             # Same US-36 override as above -- keep the error message and
             # the count label from both being shown at once (AC3).
             self.match_count_label.setVisible(False)
-            return
+            self._finish_search()
 
-        result = outcome["result"]
-        self._show_results(result.records, result.total_matches, result.hidden_by_default_count)
+        worker.finished_ok.connect(_on_ok)
+        worker.query_error.connect(_on_query_error)
+        worker.error.connect(_on_error)
+        # v4.9.12's old writeup here documented a crash from connecting
+        # QThread's own `finished` signal to `deleteLater()` BEFORE a
+        # synchronous `wait()` call later in this same method -- deleteLater()
+        # is a deferred delete, and Qt was free to run it during that
+        # `wait()`'s own event-loop pumping, so `worker` could already be a
+        # dangling C++ object by the time this method reached `wait()`/
+        # `_show_results()`. That specific crash can't happen anymore:
+        # nothing after `start()` below ever touches `worker` again --
+        # `_on_ok`/`_on_query_error`/`_on_error` above only use the values
+        # each signal hands them -- so `finished -> deleteLater()` is now
+        # the standard, safe "fire and forget" QThread shape (same pattern
+        # add_logs_view.py's own IngestWorker already uses).
+        worker.finished.connect(worker.deleteLater)
+        # Keeps a live Python reference for the worker's lifetime, same as
+        # add_logs_view.py's `self._current_worker` -- not strictly required
+        # for correctness (the QObject parent=self passed to SearchWorker()
+        # above already keeps it alive), but makes the in-flight worker
+        # inspectable/cancellable later without hunting through Qt's own
+        # object tree.
+        self._current_search_worker = worker
+        worker.start()
 
     def _show_results(self, records: List[Dict], total_matches: int, hidden_by_default_count: int = 0) -> None:
         self._rows = [_row_from_record(r) for r in records]
+        # US-79: re-apply whatever column sort is currently active (if any)
+        # to this fresh page of rows, BEFORE populating the table -- per
+        # Gal's own instruction ("re sort of the same page not rerun the
+        # query"), a sort Gal already set stays in effect across subsequent
+        # searches/filter changes rather than silently resetting to newest-
+        # first every time a filter checkbox is toggled.
+        self._apply_sort()
         self._populate_table()
 
         # 2026-08-20 (US-36, AC per Gal: "add in log explorer for the query
@@ -1246,6 +1473,74 @@ class ExplorerView(QWidget):
         self.histogram.set_buckets(buckets)
         self.histogram.setVisible(True)
 
+    def _on_header_clicked(self, column_index: int) -> None:
+        """US-79: clicking a results-table column header sorts the
+        currently-displayed page of rows by that column -- client-side
+        only, per Gal's explicit direction (see self._sort_column's own
+        comment in __init__). Clicking the SAME header again toggles
+        ascending/descending, matching the familiar spreadsheet/file-
+        explorer convention; clicking a DIFFERENT header switches to that
+        column, starting ascending."""
+        if column_index == self._sort_column:
+            self._sort_ascending = not self._sort_ascending
+        else:
+            self._sort_column = column_index
+            self._sort_ascending = True
+
+        order = Qt.SortOrder.AscendingOrder if self._sort_ascending else Qt.SortOrder.DescendingOrder
+        self.results_table.horizontalHeader().setSortIndicator(column_index, order)
+
+        self._apply_sort()
+        self._populate_table()
+
+    def _sort_key_for_column(self, column_index: int):
+        """Returns a key function for sorting self._rows by one results-
+        table column, or None for a column with no defined sort (there
+        currently isn't one -- all 4 columns are sortable -- kept as an
+        explicit fallback rather than assuming every future column will be).
+
+        Timestamp (0): sorts on the already-formatted display string
+        (_format_display_timestamp()'s "YYYY-MM-DD HH:MM:SS.mmm", or the
+        literal "unknown" for a record with no timestamp at all) rather
+        than re-parsing it -- that format is fixed-width and zero-padded,
+        so plain lexicographic order already matches chronological order;
+        "unknown" sorts after any real date (all digits < 'u' in ASCII),
+        landing timestamp-less rows at the end ascending / start
+        descending, which reads the same as UNKNOWN severity's own
+        placement below.
+
+        Severity (1): via _SEVERITY_SORT_RANK, not a text sort -- see that
+        constant's own comment for why (would otherwise sort FATAL before
+        WARN, alphabetically).
+
+        Source (2) / Message (3): case-insensitive text sort on the
+        display value shown in that column (source_label is the basename
+        already shown in the cell, not the full source_path)."""
+        if column_index == 0:
+            return lambda row: row.timestamp
+        if column_index == 1:
+            return lambda row: _SEVERITY_SORT_RANK.get(row.severity, 6)
+        if column_index == 2:
+            return lambda row: row.source_label.lower()
+        if column_index == 3:
+            return lambda row: row.message.lower()
+        return None
+
+    def _apply_sort(self) -> None:
+        """Sorts self._rows in place per the active self._sort_column/
+        self._sort_ascending state. A no-op while no column has been
+        clicked yet (self._sort_column is None), leaving rows in
+        SearchService's own natural order (newest-first)."""
+        if self._sort_column is None:
+            return
+        key_fn = self._sort_key_for_column(self._sort_column)
+        if key_fn is None:
+            return
+        # Python's sort is stable, so rows that tie on the sort key (e.g.
+        # two rows with the exact same millisecond timestamp) keep their
+        # prior relative order rather than jumping around unpredictably.
+        self._rows.sort(key=key_fn, reverse=not self._sort_ascending)
+
     def _populate_table(self) -> None:
         # Full teardown before repopulating -- see v3's stale-cell-widget
         # bleed-through fix, still relevant since severity_table_item still
@@ -1293,7 +1588,22 @@ class ExplorerView(QWidget):
         # re-showing outdated content -- the panel simply stays hidden
         # (already set above) until the user clicks a row in the CURRENT
         # results.
+        #
+        # v4.9.116 (US-73 part 1): `_run_search()` now ALSO bumps this same
+        # counter the instant a new filter/search cycle is triggered (see
+        # that method's own comment) -- needed once search became async,
+        # since this method's bump can no longer be counted on to happen
+        # before a racing context-lines lookup's own stale-render check
+        # runs. This bump stays here too, deliberately redundant: it's what
+        # actually clears `_pending_detail_row` for a row that dropped out
+        # of the just-refreshed result set, and costs nothing extra to keep.
         self._detail_render_generation += 1
+        # 2026-08-29: a click queued via the coalescing guard below
+        # (_context_lookup_in_flight) might be pending for a row that
+        # isn't even part of the just-refreshed result set anymore --
+        # drop it rather than rendering a stale row once the in-flight
+        # lookup finishes.
+        self._pending_detail_row = None
 
     # ---- time range: preset combo, since/until fields, and histogram
     # drag-zoom all write into the same (self._since, self._until) state ----
@@ -1460,8 +1770,11 @@ class ExplorerView(QWidget):
         # thread since it was first written, and now takes up to 47.175s
         # against his ~3.5M-record database -- long enough on its own to
         # make Windows mark the window "(Not Responding)", the exact
-        # symptom in his screenshots). Mirrors _run_search_uninstrumented()'s
-        # SearchWorker wiring exactly, including the same ":memory:" bypass
+        # symptom in his screenshots). Mirrors the original (pre-v4.9.116)
+        # _run_search_uninstrumented()'s SearchWorker wiring exactly,
+        # including the same ":memory:" bypass -- this method was NOT part
+        # of the v4.9.116 async conversion, still uses the original
+        # blocking-nested-QEventLoop shape
         # (a worker thread opening its own connection to ":memory:" would
         # see a separate, empty database -- production never hits this,
         # only tests) and the same explicit-deleteLater()-after-wait()
@@ -1499,6 +1812,45 @@ class ExplorerView(QWidget):
         return outcome["records"]
 
     def _render_detail(self, row: _DisplayRow) -> None:
+        """Coalescing wrapper around `_render_detail_once()` (2026-08-29,
+        AC per Gal, real logscan.log: SEVEN overlapping "_on_row_clicked:
+        full click->detail cycle" lines, 32-51s EACH, all finishing within
+        the same second, while heavy concurrent DB activity was also
+        going on). v4.9.15's `_detail_render_generation` guard (see
+        `_render_detail_once()` below) already made this CORRECT -- a
+        stale render can no longer corrupt a newer one -- but every single
+        click, even ones superseded before their query ever ran, still
+        started its own brand-new `ContextLinesWorker` + its own new
+        database connection. That's real, and entirely avoidable, cost:
+        `_context_lookup_in_flight` here means "a lookup is already
+        running" -- a click that lands while one is in flight doesn't
+        start a second one; it just records itself as `_pending_detail_row`
+        and returns immediately (still bumping `_detail_render_generation`
+        first, exactly as before, so the ALREADY-in-flight lookup still
+        correctly recognizes it's gone stale once it finishes). Once the
+        in-flight lookup returns, this wrapper's own loop notices the
+        pending row and runs exactly one more lookup for it -- and keeps
+        doing that for however many more clicks land in the meantime --
+        so a burst of N rapid clicks costs at most one lookup per real
+        "settle point" along the way, never one per click."""
+        if self._context_lookup_in_flight:
+            self._detail_render_generation += 1
+            self._pending_detail_row = row
+            return
+
+        self._context_lookup_in_flight = True
+        try:
+            while True:
+                self._render_detail_once(row)
+                next_row = self._pending_detail_row
+                self._pending_detail_row = None
+                if next_row is None:
+                    return
+                row = next_row
+        finally:
+            self._context_lookup_in_flight = False
+
+    def _render_detail_once(self, row: _DisplayRow) -> None:
         # v4.9.15: see _detail_render_generation's own comment in __init__
         # for the full mechanism/root-cause writeup. Every call claims the
         # NEXT generation number as soon as it starts -- this makes it the
@@ -1572,17 +1924,18 @@ class ExplorerView(QWidget):
         # v4.9.15: this call may have just spent anywhere from a few
         # milliseconds to (under heavy concurrent load) tens of seconds
         # blocked inside _context_lines_for()'s nested QEventLoop -- which,
-        # by pumping events, can let a NEW row click re-enter this whole
-        # method while this call was still waiting. If that happened, the
-        # newer click's own _render_detail() call has ALREADY finished
-        # completely by the time control returns here (Qt's nested event
-        # loops always unwind innermost-first, so the newer/inner call's
-        # own tail-end code -- including its addWidget()/setVisible() --
-        # runs before this older/outer call can resume). Appending this
-        # STALE row's context panel on top of that already-finished,
-        # unrelated panel would corrupt it with mismatched content -- so a
-        # render that's gone stale simply stops here instead of touching
-        # the layout further.
+        # by pumping events, can let a NEW row click land while this call
+        # was still waiting. 2026-08-29: that newer click no longer
+        # re-enters this method directly (see `_render_detail()`'s own
+        # coalescing wrapper above) -- it just bumps
+        # `_detail_render_generation` and records itself as
+        # `_pending_detail_row`, so THIS call's own generation is already
+        # stale by the time it wakes up. Appending this STALE row's context
+        # panel on top of whatever's currently in the layout would corrupt
+        # it with mismatched content -- so a render that's gone stale
+        # simply stops here instead of touching the layout further; the
+        # wrapper's own loop picks up `_pending_detail_row` right after
+        # this method returns.
         if self._detail_render_generation != my_generation:
             # 2026-08-21: this now also catches the case where the results
             # were re-filtered/re-searched (_populate_table() bumps this

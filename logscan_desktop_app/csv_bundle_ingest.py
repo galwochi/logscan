@@ -190,6 +190,28 @@ def _rewrite_records_for_member(records: List[NormalizedLogRecord], bundle_path:
         record.source = stable_source
 
 
+def _rewrite_reference_file_sources_for_member(
+    reference_file_sources: List[str], bundle_path: str, member_name: str
+) -> List[str]:
+    """2026-08-31 fix -- same root cause and fix as
+    archive_ingest.py's/json_bundle_ingest.py's own
+    `_rewrite_reference_file_sources_for_member()` (see archive_ingest.py's
+    docstring for the full real-evidence writeup): the streaming path's
+    `reference_file_sources` list is populated from `first_source`, a
+    plain string captured BEFORE `member_on_chunk()`'s per-chunk
+    `_rewrite_records_for_member()` call ever runs, so it was never
+    corrected to the stable `<bundle_path>::<member_name>` identity the
+    way `records`' own `.source` field is -- causing
+    SearchService.retag_source_as_reference_file() to match 0 rows for a
+    CSV-bundle member that's entirely non-log content. Mirrors that same
+    fix here: at most 0 or 1 entry per member, every one rewritten to the
+    real stable identity."""
+    if not reference_file_sources:
+        return []
+    stable_source = f"{bundle_path}::{member_name}"
+    return [stable_source for _ in reference_file_sources]
+
+
 def try_ingest_csv_bundle(
     path: str,
     on_progress: Optional[Callable[[str, int], None]] = None,
@@ -284,7 +306,11 @@ def try_ingest_csv_bundle(
                 _rewrite_records_for_member(member_result.records, path, member_name)
                 all_records.extend(member_result.records)
             else:
-                reference_file_sources.extend(member_result.reference_file_sources)
+                reference_file_sources.extend(
+                    _rewrite_reference_file_sources_for_member(
+                        member_result.reference_file_sources, path, member_name
+                    )
+                )
             total_count += member_result.total_count
             for sev, n in member_result.severity_counts.items():
                 severity_counts[sev] = severity_counts.get(sev, 0) + n

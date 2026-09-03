@@ -95,6 +95,36 @@ def test_ingest_paths_adds_a_recent_item_and_pushes_to_the_store(qtbot, tmp_path
     assert not view.status_label.isVisible()
 
 
+def test_a_completed_import_logs_filename_and_duration_at_warning_level(qtbot, tmp_path, caplog):
+    """Regression test for the 2026-08-24 change (Gal: "please add to app
+    logs the total duration of every imported files with name and
+    duration time"). ingest_worker.py already logged this exact
+    information ("Ingest finished: <path> -- <count> records in <elapsed>s")
+    at INFO level -- the real gap was visibility, since Gal's own
+    logscan.log is dominated by WARNING-level add_records/search timing
+    lines. Bumped to WARNING (wording also changed to "Import finished:"
+    for parity with store_worker.py's equivalent line) so it's as easy to
+    spot/grep as everything else Gal has been watching this session."""
+    store = IngestedStore()
+    view = AddLogsView(store)
+    qtbot.addWidget(view)
+
+    log_path = _write_sample_log(tmp_path)
+    caplog.set_level(logging.WARNING, logger="logscan")
+    caplog.clear()
+    view.ingest_paths([log_path])
+
+    qtbot.waitUntil(lambda: store.has_any_records(), timeout=_WAIT_TIMEOUT_MS)
+
+    matches = [
+        r for r in caplog.records
+        if r.levelname == "WARNING" and "Import finished:" in r.message
+    ]
+    assert len(matches) == 1, f"expected exactly one WARNING 'Import finished:' line, got: {[r.message for r in caplog.records]}"
+    assert log_path in matches[0].message
+    assert "records in" in matches[0].message
+
+
 def test_ingest_paths_shows_an_error_for_a_missing_file_without_crashing(qtbot):
     store = IngestedStore()
     view = AddLogsView(store)
@@ -160,6 +190,11 @@ def test_progress_row_is_visible_as_soon_as_ingestion_starts_and_hides_when_done
 
 
 def test_cancel_button_stops_an_in_flight_ingest_and_adds_no_records(qtbot, tmp_path):
+    """US-57 (2026-08-25): Cancel now only stops the file it interrupts --
+    anything else still queued behind it continues automatically, rather
+    than being silently dropped (see add_logs_view.py's module docstring
+    and _on_cancel_clicked()'s own comment for the full history/reversal
+    of the original AC)."""
     store = IngestedStore()
     view = AddLogsView(store)
     qtbot.addWidget(view)
@@ -177,16 +212,74 @@ def test_cancel_button_stops_an_in_flight_ingest_and_adds_no_records(qtbot, tmp_
     qtbot.mouseClick(view.cancel_button, _left_button())
     assert not view.cancel_button.isEnabled()  # immediate feedback that the click registered
 
+    # The still-queued file is NOT dropped -- it starts automatically and
+    # finishes normally right behind the cancelled one, same as if Cancel
+    # had never been clicked. (The cancelled file's own "Cancelled..."
+    # status message is real -- see
+    # test_cancel_message_mentions_continuing_files_when_queue_is_non_empty
+    # below for a deterministic check of its exact text -- but it's a
+    # genuine race to also observe it here in the same test: queued.log is
+    # small enough that its own worker can finish and overwrite
+    # status_label again before a qtbot poll ever catches the interim
+    # state.)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+    assert view._queue == []  # drained normally, not cleared out from under it
+
+    # Nothing was added for the cancelled file itself...
+    assert not store.has_any_records() or view.recent_list.count() == 1
+
+    # ...but the queued file went on to store its own real records.
+    assert store.has_any_records()
+    assert view.recent_list.count() == 1
+    newest_row = view.recent_list.itemWidget(view.recent_list.item(0))
+    assert "queued.log" in _row_text(newest_row)
+
+
+def test_cancel_message_mentions_continuing_files_when_queue_is_non_empty(qtbot, tmp_path):
+    """Deterministic check of the exact "Cancelled..." message text added
+    for US-57 -- calls _on_worker_cancelled() directly (as several other
+    tests in this file already do, e.g.
+    test_a_cancelled_ingest_does_not_record_a_fingerprint) with the queue
+    pre-populated, and reads status_label.text() immediately afterwards,
+    before any real background worker's finish signal could possibly be
+    delivered (that requires the Qt event loop to spin, which hasn't
+    happened yet at this point in the call stack) -- avoiding the same
+    race the end-to-end test above calls out."""
+    store = IngestedStore()
+    view = AddLogsView(store)
+    qtbot.addWidget(view)
+
+    queued_path = _write_sample_log(tmp_path, "queued.log")
+    view._queue = [queued_path]
+
+    view._on_worker_cancelled("/some/cancelled/path.log", stored_count=0)
+
+    assert "Cancelled" in view.status_label.text()
+    assert "Any other queued files will continue processing" in view.status_label.text()
+
+    # Let the real worker _on_worker_cancelled() just kicked off for
+    # queued_path actually finish before the test tears the widget down --
+    # returning early here with a live background thread is exactly the
+    # segfault risk documented elsewhere in this file.
+    qtbot.waitUntil(lambda: store.has_any_records(), timeout=_WAIT_TIMEOUT_MS)
+
+
+def test_cancel_with_nothing_else_queued_does_not_mention_continuing_files(qtbot, tmp_path):
+    """The "Any other queued files will continue processing" note (added
+    for US-57) must only appear when there's actually something left to
+    continue -- otherwise it's a confusing, false promise."""
+    store = IngestedStore()
+    view = AddLogsView(store)
+    qtbot.addWidget(view)
+
+    big_path = _write_big_log(tmp_path, "big.log", n_lines=100_000)
+    view.ingest_paths([big_path])
+    qtbot.mouseClick(view.cancel_button, _left_button())
     qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
 
     assert not view.status_label.isHidden()
     assert "Cancelled" in view.status_label.text()
-    assert "big.log" in view.status_label.text()
-    # Nothing was added for the cancelled file...
-    assert not store.has_any_records()
-    assert view.recent_list.count() == 0
-    # ...and the still-queued file was dropped too, not silently processed.
-    assert view._queue == []
+    assert "continue processing" not in view.status_label.text()
 
 
 def test_cancelling_leaves_the_view_usable_for_a_fresh_ingest_afterwards(qtbot, tmp_path):
@@ -364,14 +457,19 @@ def test_explorer_shows_millisecond_precision_timestamp_for_a_real_row(qtbot, tm
     qtbot.waitUntil(lambda: win.ingested_store.has_any_records(), timeout=_WAIT_TIMEOUT_MS)
     explorer = win._views["explorer"]
 
-    # Row 1: most-recently-ingested first (see
-    # test_ingested_file_records_appear_at_top_of_explorer_table) puts the
-    # unrecognized line (read second) at row 0 and this ERROR line at row
-    # 1 -- it has a real, non-round millisecond value (,884), which the
-    # table must show exactly, not truncated to whole seconds.
-    assert explorer.results_table.item(1, 0).text() == "2026-08-11 09:14:02.884"
+    # Row 0: US-77 (2026-09-02, per Gal's chosen "Exclude fallback rows
+    # from ranking" fix) means Log Explorer's default (no-filter) view no
+    # longer shows timestamp_fallback rows at all -- see
+    # test_explorer_flags_an_inferred_timestamp_for_an_unrecognized_line
+    # right below for where the unrecognized line now shows up instead.
+    # This file's real ERROR line is therefore the ONLY row in the
+    # default view, so it's row 0, not row 1 -- it has a real, non-round
+    # millisecond value (,884), which the table must show exactly, not
+    # truncated to whole seconds.
+    assert explorer.results_table.rowCount() == 1
+    assert explorer.results_table.item(0, 0).text() == "2026-08-11 09:14:02.884"
 
-    explorer._on_row_clicked(1, 0)
+    explorer._on_row_clicked(0, 0)
     from PySide6.QtWidgets import QLabel
 
     fields = explorer.detail_panel.findChild(QLabel, "explorer-detail-fields")
@@ -390,6 +488,24 @@ def test_explorer_flags_an_inferred_timestamp_for_an_unrecognized_line(qtbot, tm
     win._views["add-logs"].ingest_paths([str(path)])
     qtbot.waitUntil(lambda: win.ingested_store.has_any_records(), timeout=_WAIT_TIMEOUT_MS)
     explorer = win._views["explorer"]
+
+    # US-77 (2026-09-02, per Gal's chosen "Exclude fallback rows from
+    # ranking" fix): the unrecognized/fallback line no longer appears in
+    # Log Explorer's default (no-filter) view at all -- see
+    # test_search_hides_blank_line_tagged_rows_by_default (search_service
+    # tests) for the same underlying behavior. It's still fully reachable
+    # via the "Inferred timestamp" tag checkbox (same mechanism already
+    # covered by test_tag_checkbox_filters_to_inferred_timestamp_rows_only
+    # in test_explorer_filters.py) -- selecting it here is what now
+    # surfaces the row this test is actually about. Checking a single tag
+    # checkbox filters TO that tag (an OR-group of exactly the checked
+    # tags), not "show the default view plus this tag" -- same established
+    # semantics test_tag_checkbox_filters_to_inferred_timestamp_rows_only
+    # already locks in -- so only the 1 fallback row shows once checked,
+    # not both rows.
+    assert explorer.results_table.rowCount() == 1  # only the real ERROR row, by default
+    explorer._tag_checks["timestamp_fallback"].setChecked(True)
+    assert explorer.results_table.rowCount() == 1  # only the fallback row, now that the tag filter is selected
 
     # Row 0: most-recently-ingested first (see
     # test_ingested_file_records_appear_at_top_of_explorer_table) puts
@@ -823,7 +939,11 @@ def test_clicking_cancel_mid_store_stops_early_keeps_partial_records_and_shows_a
 
     stored = search_service.count()
     assert 0 < stored < n_lines, "cancelling partway through should stop short of storing every record, but keep what was already stored"
-    assert view._queue == [], "Cancel must drop anything else queued behind it, same as a parse-phase cancel"
+    # (Only one file was ever queued in this test, so this stays empty
+    # either way -- see test_cancel_button_stops_an_in_flight_ingest_and_
+    # adds_no_records above for the actual "queue keeps going" proof,
+    # US-57.)
+    assert view._queue == []
     assert view._storing is False, "the storing flag must be cleared so a later file isn't permanently blocked from starting"
     assert view._store_cancel_requested is False, "the cancel flag must be reset so it doesn't leak into the next file's store"
     assert not view.cancel_button.isEnabled()
@@ -1142,6 +1262,118 @@ def test_skipping_an_already_imported_file_is_logged(qtbot, tmp_path, caplog):
     assert len(summary_lines) == 1
 
 
+# ==== Content-hash fallback for the skip check (2026-08-23, AC per Gal:
+# "IS THIS NOEMAL?" against a real logscan.log showing a 220MB,
+# OneDrive-synced access.log fully re-parsed for ~7 minutes, storing
+# 0/20000 new records in every single chunk -- root-caused to OneDrive's
+# own sync/hydration cycle touching a file's mtime without changing a
+# single byte of its real content, which silently defeated the exact
+# (size, mtime) check above every time it happened. Gal confirmed no data
+# was lost -- he'd re-added files already imported before -- but ~7
+# minutes were wasted re-parsing a file the skip-check above exists
+# specifically to avoid re-parsing. These tests cover the fallback: when
+# size still matches but mtime doesn't, fall back to comparing real file
+# content via a hash instead of metadata. ====
+
+def test_reingesting_a_file_with_touched_mtime_but_unchanged_content_is_skipped(qtbot, tmp_path, monkeypatch):
+    """Simulates exactly what a cloud-sync client (OneDrive, confirmed in
+    Gal's own logscan.log path) can do on its own: touch a file's mtime
+    with zero content change. Must be recognized as unchanged via content
+    hash and skipped -- no real re-parse."""
+    import os
+
+    from logscan_desktop_app import ingest_worker as ingest_worker_module
+    from logscan_desktop_app.search_service import SearchService
+
+    real_ingest_file = ingest_worker_module.ingest_file
+    call_count = {"n": 0}
+
+    def counting_ingest_file(*args, **kwargs):
+        call_count["n"] += 1
+        return real_ingest_file(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_worker_module, "ingest_file", counting_ingest_file)
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    path = _write_sample_log(tmp_path)
+    view.ingest_paths([path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+    assert call_count["n"] == 1
+    assert search_service.file_content_hash(path) is not None, (
+        "a successful real ingest must record a content hash for this fallback to work at all"
+    )
+
+    # Simulate a cloud-sync "touch": identical bytes, new mtime.
+    stat_before = os.stat(path)
+    os.utime(path, (stat_before.st_atime, stat_before.st_mtime + 3600))
+
+    view.ingest_paths([path])
+
+    # Skipped synchronously inside ingest_paths() itself (via the hash
+    # fallback) -- confirms this never reached a real re-parse.
+    assert call_count["n"] == 1, "an mtime-only touch with unchanged content must not trigger a re-parse"
+    assert view._current_worker is None
+    assert view._queue == []
+    assert search_service.count() == 2
+    assert view.recent_list.count() == 2
+
+
+def test_reingesting_a_same_size_but_actually_different_file_is_not_skipped(qtbot, tmp_path, monkeypatch):
+    """Guards the fallback against the one wrong shortcut it must never
+    take: "size still matches, so it's probably fine". A file that
+    genuinely changed content while staying exactly the same byte length
+    (a single byte flipped here, for a clean, deterministic repro) must
+    still be treated as changed and fully re-ingested -- the content hash,
+    not just the size, is what actually decides this."""
+    import os
+
+    from logscan_desktop_app import ingest_worker as ingest_worker_module
+    from logscan_desktop_app.search_service import SearchService
+
+    real_ingest_file = ingest_worker_module.ingest_file
+    call_count = {"n": 0}
+
+    def counting_ingest_file(*args, **kwargs):
+        call_count["n"] += 1
+        return real_ingest_file(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_worker_module, "ingest_file", counting_ingest_file)
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    path = _write_sample_log(tmp_path)
+    view.ingest_paths([path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+    assert call_count["n"] == 1
+
+    # Flip exactly one ASCII digit in place -- identical byte length,
+    # genuinely different content.
+    original_bytes = bytearray(open(path, "rb").read())
+    flipped = False
+    for i, b in enumerate(original_bytes):
+        if 48 <= b <= 57:  # '0'-'9'
+            original_bytes[i] = 48 + ((b - 48 + 1) % 10)
+            flipped = True
+            break
+    assert flipped, "test setup bug: sample log must contain at least one digit to flip"
+    with open(path, "wb") as f:
+        f.write(original_bytes)
+    stat_after = os.stat(path)
+    os.utime(path, (stat_after.st_atime, stat_after.st_mtime + 3600))
+
+    view.ingest_paths([path])
+    qtbot.waitUntil(lambda: call_count["n"] == 2, timeout=_WAIT_TIMEOUT_MS)
+
+
 def test_cancel_clicked_is_logged_with_the_phase_it_interrupted(qtbot, tmp_path, caplog):
     store = IngestedStore()
     view = AddLogsView(store)
@@ -1272,3 +1504,199 @@ def test_worker_error_completion_is_logged(qtbot, tmp_path, caplog, monkeypatch)
     matches = [r for r in caplog.records if "Ingest failed unexpectedly" in r.message]
     assert len(matches) == 1
     assert "bad.log" in matches[0].message
+
+
+# ==== Cross-path duplicate CONTENT detection (US-70, 2026-08-31) -- per
+# Gal: "Please open a bug for fixing duplications files parsing when the
+# same file import from different path logscan reimport and reparse it",
+# backed by two real pairs in his own logscan.log, each imported minutes
+# apart with identical size and record count:
+# network_log_samples.txt/network_log_samples (1).txt and
+# abnormal_label.txt/abnormal_label(1).txt. Distinct from the
+# already-imported/unchanged tests above: those are the SAME path seeing
+# itself again; these are two genuinely DIFFERENT paths (the real
+# Windows/browser "keep both" duplicate-download naming pattern) that
+# happen to hold identical bytes. Gal's own confirmed scope: ASK the
+# user every time via a real QMessageBox.question() prompt, same pattern
+# already established in alert_rules_dialog.py's own delete
+# confirmation (and its test file's monkeypatch approach, reused here).
+# ====
+
+
+def _write_file_with_content(tmp_path, name, content):
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    return str(path)
+
+
+def test_a_cross_path_duplicate_prompts_the_user_via_a_real_messagebox(qtbot, tmp_path, monkeypatch):
+    """The core regression this bug was about: dropping a second file
+    whose content exactly matches an already-imported file (under a
+    different, Windows-"keep both"-style name) must ask, not silently
+    skip and not silently import."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from logscan_desktop_app.search_service import SearchService
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    original_path = _write_file_with_content(tmp_path, "network_log_samples.txt", _SAMPLE_LOG)
+    view.ingest_paths([original_path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+
+    prompts = []
+
+    def _fake_question(*args, **kwargs):
+        prompts.append(args)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(_fake_question))
+
+    duplicate_path = _write_file_with_content(tmp_path, "network_log_samples (1).txt", _SAMPLE_LOG)
+    view.ingest_paths([duplicate_path])
+    qtbot.waitUntil(lambda: search_service.count() == 4, timeout=_WAIT_TIMEOUT_MS)
+
+    assert len(prompts) == 1, "a real cross-path content duplicate must trigger exactly one prompt"
+
+
+def test_confirming_the_duplicate_prompt_imports_the_file_anyway(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from logscan_desktop_app.search_service import SearchService
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    original_path = _write_file_with_content(tmp_path, "abnormal_label.txt", _SAMPLE_LOG)
+    view.ingest_paths([original_path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes))
+
+    duplicate_path = _write_file_with_content(tmp_path, "abnormal_label(1).txt", _SAMPLE_LOG)
+    view.ingest_paths([duplicate_path])
+
+    # Yes -> imported anyway -- records really land in search_service,
+    # same as any other real import, not silently discarded.
+    qtbot.waitUntil(lambda: search_service.count() == 4, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+    assert view.recent_list.count() == 2
+
+
+def test_declining_the_duplicate_prompt_skips_the_file_and_shows_why(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from logscan_desktop_app.search_service import SearchService
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    original_path = _write_file_with_content(tmp_path, "network_log_samples.txt", _SAMPLE_LOG)
+    view.ingest_paths([original_path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.StandardButton.No))
+
+    duplicate_path = _write_file_with_content(tmp_path, "network_log_samples (1).txt", _SAMPLE_LOG)
+    view.ingest_paths([duplicate_path])
+
+    # No -> skipped, exactly like the existing already-imported skip path:
+    # synchronous, inside ingest_paths() itself, nothing queued.
+    assert view._current_worker is None
+    assert view._queue == []
+    assert search_service.count() == 2, "declining the prompt must not import any new records"
+    assert view.recent_list.count() == 2  # original item + the new "skipped" entry
+
+    newest_item = view.recent_list.item(0)
+    newest_row = view.recent_list.itemWidget(newest_item)
+    row_text = _row_text(newest_row)
+    assert "duplicate content" in row_text
+    assert "network_log_samples.txt" in row_text  # names the file it duplicates
+
+
+def test_two_unrelated_files_never_trigger_the_duplicate_prompt(qtbot, tmp_path, monkeypatch):
+    """Genuinely unrelated files (different name, different content) must
+    never even reach QMessageBox.question -- the cheap size+name lookup
+    finds no candidate at all, so the real file is never even hashed."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from logscan_desktop_app.search_service import SearchService
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    first_path = _write_sample_log(tmp_path, "first.log")
+    view.ingest_paths([first_path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+
+    calls = {"n": 0}
+
+    def _fake_question(*args, **kwargs):
+        calls["n"] += 1
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(_fake_question))
+
+    second_path = _write_sample_log(tmp_path, "second.log")  # genuinely unrelated filename AND content
+    view.ingest_paths([second_path])
+    qtbot.waitUntil(lambda: search_service.count() == 4, timeout=_WAIT_TIMEOUT_MS)
+
+    assert calls["n"] == 0, "two unrelated files must never trigger the duplicate-content prompt"
+
+
+def test_same_name_and_size_but_different_content_never_triggers_the_prompt(qtbot, tmp_path, monkeypatch):
+    """The real false-positive this design specifically guards against
+    (why Gal's own scope decision required a real content hash, not just
+    size+name): a same-size, same-base-name file that genuinely has
+    different bytes must import completely normally, with no prompt at
+    all -- only a REAL content match (confirmed at the SearchService
+    level in test_search_service.py) should ever ask."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from logscan_desktop_app.search_service import SearchService
+
+    store = IngestedStore()
+    search_service = SearchService(db_path=":memory:")
+    view = AddLogsView(store, search_service=search_service)
+    qtbot.addWidget(view)
+
+    # Same length, deliberately different bytes -- confirmed equal below
+    # before either file is even written, so this test is actually
+    # exercising the "same size, different content" scenario it claims to.
+    content_a = "2026-08-11 09:14:00,000 INFO - message AAAA\n"
+    content_b = "2026-08-11 09:14:00,000 INFO - message BBBB\n"
+    assert len(content_a) == len(content_b)
+
+    original_path = _write_file_with_content(tmp_path, "report.log", content_a)
+    view.ingest_paths([original_path])
+    qtbot.waitUntil(lambda: search_service.count() == 1, timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: view.progress_row.isHidden(), timeout=_WAIT_TIMEOUT_MS)
+
+    calls = {"n": 0}
+
+    def _fake_question(*args, **kwargs):
+        calls["n"] += 1
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(_fake_question))
+
+    different_content_path = _write_file_with_content(
+        tmp_path, "report (1).log", "2026-08-11 09:14:00,000 INFO - message BBBB\n"
+    )
+    view.ingest_paths([different_content_path])
+    qtbot.waitUntil(lambda: search_service.count() == 2, timeout=_WAIT_TIMEOUT_MS)
+
+    assert calls["n"] == 0, "same size/name with genuinely different content must not be flagged as a duplicate"

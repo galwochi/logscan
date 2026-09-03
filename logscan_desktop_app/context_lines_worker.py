@@ -69,7 +69,14 @@ class ContextLinesWorker(QThread):
     def run(self) -> None:  # noqa: D102 -- QThread override
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False (2026-08-24): this is a pure-read,
+            # opened-and-closed-every-click connection -- proactively
+            # checkpointing a possibly-bloated WAL isn't this call's job
+            # (add_records()'s own post-insert checkpoint already handles
+            # that during an active ingest) and doing it anyway was real,
+            # evidenced contention against that SAME checkpoint. See
+            # schema.connect()'s own docstring for the full writeup.
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             # v4.9.14: the composite index that makes context_lines() fast
             # is built HERE -- on this background thread, lazily, only the
             # first time it's actually needed -- and deliberately NOT as

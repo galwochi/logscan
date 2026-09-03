@@ -21,6 +21,7 @@ Run with: python -m pytest tests/test_detection_service.py -v
 import time
 from datetime import datetime, timedelta, timezone
 
+from logscan_desktop_app import detection_service
 from logscan_desktop_app.detection_service import DetectionService
 from logscan_desktop_app.ingest_pipeline import ingest_file
 from logscan_desktop_app.search_service import SearchService
@@ -317,6 +318,19 @@ def test_two_detection_services_sharing_a_real_db_path_only_fetch_once(tmp_path,
         return real_records_for_detection(self, *args, **kwargs)
 
     monkeypatch.setattr(SearchService, "records_for_detection", spying_records_for_detection)
+    # US-84 part 3 (2026-09-03) turned the cache's count match from exact
+    # into "close enough" (see DETECTION_CACHE_COUNT_TOLERANCE/
+    # DETECTION_CACHE_MAX_AGE_SECONDS) -- the count tolerance is zeroed
+    # out here so THIS test keeps exercising the original, still-real
+    # guarantee it was written for ("any genuine count change invalidates
+    # the cache, this is not 'always return the first answer forever'")
+    # without needing to write thousands of lines just to exceed a
+    # nonzero tolerance. DETECTION_CACHE_MAX_AGE_SECONDS is deliberately
+    # left at its real default (comfortably longer than this fast test
+    # takes to run) so the "same count -> reuse" assertion just below
+    # still exercises real production behavior, not a special case. The
+    # tolerance behavior itself gets its own dedicated tests below.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
 
     # Two SEPARATE SearchService instances against the same real,
     # file-backed db_path -- exactly what DashboardRebuildWorker and
@@ -348,6 +362,171 @@ def test_two_detection_services_sharing_a_real_db_path_only_fetch_once(tmp_path,
     clustered, _ = detection_b.clustered_issues()
     assert len(clustered) == 2
     assert len(fetch_calls) == 2, "a real count change must invalidate the shared cache and re-fetch"
+
+
+# ==== US-84 part 3 (2026-09-03): bounded-staleness cache reuse -- real
+# evidence: Gal's own fresh logscan.log + py-spy dump from a heavy,
+# sustained batch-import session (13 large files back to back, 600K+
+# records in ~10 minutes) showed the EXACT-count-match cache above
+# essentially never actually hitting during active import -- by the time
+# one worker's own detection pass finished (5-25s+ on his real machine),
+# thousands of new rows had already landed from still-importing files,
+# so the count had moved on and the next call missed the cache. Worst
+# case seen directly in his log: AlertsEvaluateWorker.evaluate() alone
+# took 52.9s in one call -- two back-to-back cache misses
+# (clustered_issues() then active_alerts()) within the same cycle. See
+# detection_service.py's DETECTION_CACHE_MAX_AGE_SECONDS/
+# DETECTION_CACHE_COUNT_TOLERANCE module comment for the full writeup
+# and the real numbers chosen. These tests monkeypatch `SearchService.count`
+# directly (rather than inserting thousands of real rows) to exercise the
+# tolerance boundaries deterministically and fast. ====
+
+def test_small_recent_count_drift_reuses_the_shared_cache(tmp_path, monkeypatch):
+    """A handful of new rows landing between two workers' near-
+    simultaneous calls (well within DETECTION_CACHE_COUNT_TOLERANCE, well
+    within DETECTION_CACHE_MAX_AGE_SECONDS) must reuse the shared cache,
+    not pay for a second full fetch -- this is the exact "Dashboard and
+    Alerts both wake up off the same resultsChanged emission, but a
+    concurrent import inserted a few rows in between" scenario."""
+    db_path = str(tmp_path / "shared_detection_cache_drift.db")
+    fetch_calls = []
+    real_records_for_detection = SearchService.records_for_detection
+
+    def spying_records_for_detection(self, *args, **kwargs):
+        fetch_calls.append(1)
+        return real_records_for_detection(self, *args, **kwargs)
+
+    monkeypatch.setattr(SearchService, "records_for_detection", spying_records_for_detection)
+
+    service_a = SearchService(db_path=db_path)
+    _write_and_ingest(service_a, tmp_path, "app.log", [_log_line(BASE, "ERROR", "boom")])
+    detection_a = DetectionService(service_a)
+    detection_b = DetectionService(SearchService(db_path=db_path))
+
+    real_count = SearchService.count
+    detection_a.ranked_issues()
+    assert len(fetch_calls) == 1
+
+    # Simulate a few hundred rows having landed from a concurrent import
+    # by the time detection_b's own worker calls in -- well under
+    # DETECTION_CACHE_COUNT_TOLERANCE (2,000).
+    monkeypatch.setattr(SearchService, "count", lambda self: real_count(self) + 250)
+    detection_b.active_alerts()
+    assert len(fetch_calls) == 1, (
+        "a small, recent count drift (well within tolerance) must still reuse the shared "
+        "cache -- this is the whole point of the bounded-staleness change"
+    )
+
+
+def test_count_drift_beyond_tolerance_still_forces_a_refetch(tmp_path, monkeypatch):
+    """The tolerance is bounded, not unlimited -- a drift larger than
+    DETECTION_CACHE_COUNT_TOLERANCE must still invalidate the cache even
+    when well within the time window, so a real, substantial batch of new
+    data is never left unpicked-up just because it arrived quickly."""
+    db_path = str(tmp_path / "shared_detection_cache_drift2.db")
+    fetch_calls = []
+    real_records_for_detection = SearchService.records_for_detection
+
+    def spying_records_for_detection(self, *args, **kwargs):
+        fetch_calls.append(1)
+        return real_records_for_detection(self, *args, **kwargs)
+
+    monkeypatch.setattr(SearchService, "records_for_detection", spying_records_for_detection)
+
+    service_a = SearchService(db_path=db_path)
+    _write_and_ingest(service_a, tmp_path, "app.log", [_log_line(BASE, "ERROR", "boom")])
+    detection_a = DetectionService(service_a)
+    detection_b = DetectionService(SearchService(db_path=db_path))
+
+    real_count = SearchService.count
+    detection_a.ranked_issues()
+    assert len(fetch_calls) == 1
+
+    # Well beyond DETECTION_CACHE_COUNT_TOLERANCE (2,000) -- a real,
+    # substantial change, not import-cadence noise.
+    monkeypatch.setattr(SearchService, "count", lambda self: real_count(self) + 50_000)
+    detection_b.active_alerts()
+    assert len(fetch_calls) == 2, (
+        "a count drift beyond the tolerance must still force a fresh fetch, exactly like "
+        "the original exact-match cache did"
+    )
+
+
+def test_cache_expires_after_max_age_even_with_no_count_drift_at_all(tmp_path, monkeypatch):
+    """The staleness bound is BOTH a count tolerance AND a time bound --
+    even a cache entry whose count hasn't drifted at all must not be
+    reused forever once DETECTION_CACHE_MAX_AGE_SECONDS has passed
+    (monkeypatched here via `detection_service.time.monotonic`, not a
+    real sleep, so this stays fast and deterministic)."""
+    db_path = str(tmp_path / "shared_detection_cache_age.db")
+    fetch_calls = []
+    real_records_for_detection = SearchService.records_for_detection
+
+    def spying_records_for_detection(self, *args, **kwargs):
+        fetch_calls.append(1)
+        return real_records_for_detection(self, *args, **kwargs)
+
+    monkeypatch.setattr(SearchService, "records_for_detection", spying_records_for_detection)
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(detection_service.time, "monotonic", lambda: fake_now[0])
+
+    service_a = SearchService(db_path=db_path)
+    _write_and_ingest(service_a, tmp_path, "app.log", [_log_line(BASE, "ERROR", "boom")])
+    detection_a = DetectionService(service_a)
+    detection_b = DetectionService(SearchService(db_path=db_path))
+
+    detection_a.ranked_issues()
+    assert len(fetch_calls) == 1
+
+    # Advance the fake clock past DETECTION_CACHE_MAX_AGE_SECONDS with the
+    # record count completely unchanged -- must still refetch, not treat
+    # "count matches" as sufficient on its own forever.
+    fake_now[0] += detection_service.DETECTION_CACHE_MAX_AGE_SECONDS + 0.5
+    detection_b.active_alerts()
+    assert len(fetch_calls) == 2, (
+        "a cache entry older than DETECTION_CACHE_MAX_AGE_SECONDS must be treated as stale "
+        "even when the record count hasn't changed at all"
+    )
+
+
+def test_same_instance_reuses_cache_across_a_small_drift_within_one_evaluate_cycle(tmp_path, monkeypatch):
+    """Mirrors AlertsEvaluateWorker's own real call shape: ONE
+    DetectionService instance calls clustered_issues() (US-16's
+    "new error type" rule) then active_alerts() (the "spike" rule) back
+    to back within a single evaluate() cycle -- Gal's own log showed this
+    exact pair taking up to 52.9s combined when a concurrent import moved
+    the count between them. This instance's own opportunistic per-
+    instance short-circuit stays an EXACT match (see _detection_records()'s
+    own comment for why -- every ":memory:" test in this file relies on
+    that), but its own first fetch already wrote itself into the SHARED
+    cache too (real db_path here, so share_cache=True) -- so a small,
+    recent drift between the two calls still gets caught there and
+    reused, without needing a fresh fetch."""
+    db_path = str(tmp_path / "same_instance_drift.db")
+    fetch_calls = []
+    real_records_for_detection = SearchService.records_for_detection
+
+    def spying_records_for_detection(self, *args, **kwargs):
+        fetch_calls.append(1)
+        return real_records_for_detection(self, *args, **kwargs)
+
+    monkeypatch.setattr(SearchService, "records_for_detection", spying_records_for_detection)
+
+    service = SearchService(db_path=db_path)
+    _write_and_ingest(service, tmp_path, "app.log", [_log_line(BASE, "ERROR", "boom")])
+    detection = DetectionService(service)
+
+    real_count = SearchService.count
+    detection.clustered_issues()
+    assert len(fetch_calls) == 1
+
+    monkeypatch.setattr(SearchService, "count", lambda self: real_count(self) + 100)
+    detection.active_alerts()
+    assert len(fetch_calls) == 1, (
+        "the SAME DetectionService instance's own two calls within one evaluate() cycle "
+        "must reuse its per-instance cache across a small, recent drift too"
+    )
 
 
 def test_memory_db_detection_services_never_share_the_cache(monkeypatch):

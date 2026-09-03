@@ -122,6 +122,62 @@ def test_connect_runs_the_startup_checkpoint_automatically(tmp_path, monkeypatch
     )
 
 
+def test_connect_with_check_wal_bloat_false_skips_the_startup_checkpoint(tmp_path, monkeypatch):
+    """2026-08-24 fix (Gal: "still looking slow" -- a real 2.72GB conn.log
+    ingest whose logscan.log showed repeated "WAL checkpoint busy ...
+    retrying" storms directly overlapping search/context_lines calls).
+    search_worker.py/context_lines_worker.py/distinct_sources_worker.py/
+    ranked_issues_worker.py now pass check_wal_bloat=False when opening
+    their own short-lived, read-only SearchService -- see schema.connect()'s
+    own docstring for the full root-cause writeup. This is the direct,
+    end-to-end regression guard: connect(db_path, check_wal_bloat=False)
+    against an already-bloated WAL must NOT run any checkpoint statement
+    at all, unlike the default (True) behavior every test above this one
+    already protects."""
+    monkeypatch.setattr(schema, "_STARTUP_WAL_CHECKPOINT_THRESHOLD_BYTES", 1000)
+    db_path = str(tmp_path / "bloated_but_skipped.db")
+    conn1 = schema.connect(db_path)
+    _grow_wal_without_checkpointing(conn1)
+
+    wal_path = db_path + "-wal"
+    wal_size_before = os.path.getsize(wal_path)
+    assert wal_size_before >= 1000, "test setup should have produced a real bloated WAL"
+
+    conn2 = schema.connect(db_path, check_wal_bloat=False)
+
+    wal_size_after = os.path.getsize(wal_path)
+    assert wal_size_after == wal_size_before, (
+        "check_wal_bloat=False must skip the startup checkpoint entirely -- the WAL "
+        f"size must be completely unchanged (before={wal_size_before}, after={wal_size_after})"
+    )
+    assert conn2 is not None  # the connection itself must still open and work normally
+
+
+def test_connect_default_still_runs_the_startup_checkpoint_unchanged(tmp_path, monkeypatch):
+    """Companion to the test above: confirms adding `check_wal_bloat` as a
+    new parameter did NOT change connect()'s default (True) behavior for
+    every existing caller that doesn't pass it -- same exact assertion
+    test_connect_runs_the_startup_checkpoint_automatically above already
+    makes, repeated here so the two "with the new param" tests sit next to
+    each other and are obviously a true/false pair."""
+    monkeypatch.setattr(schema, "_STARTUP_WAL_CHECKPOINT_THRESHOLD_BYTES", 1000)
+    db_path = str(tmp_path / "bloated_default.db")
+    conn1 = schema.connect(db_path)
+    _grow_wal_without_checkpointing(conn1)
+
+    wal_path = db_path + "-wal"
+    wal_size_before = os.path.getsize(wal_path)
+    assert wal_size_before >= 1000
+
+    schema.connect(db_path)  # no check_wal_bloat passed -- must default to True
+
+    wal_size_after = os.path.getsize(wal_path)
+    assert wal_size_after < wal_size_before, (
+        "connect() with no check_wal_bloat argument must still default to True "
+        "(unchanged pre-existing behavior)"
+    )
+
+
 def test_startup_checkpoint_failure_does_not_raise(tmp_path, monkeypatch):
     # A checkpoint that can't complete (e.g. a concurrent reader briefly
     # holding a lock) must never turn app startup into a crash -- the

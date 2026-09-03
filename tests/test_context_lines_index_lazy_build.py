@@ -41,6 +41,8 @@ Run with: python -m pytest tests/test_context_lines_index_lazy_build.py -v
 """
 
 import sqlite3
+import threading
+import time
 
 from logscan_desktop_app._vendored_storage import schema
 
@@ -120,3 +122,97 @@ def test_ensure_context_lines_index_actually_makes_the_index_usable(tmp_path):
     plan_text = " ".join(str(tuple(r)) for r in plan_rows)
     assert _INDEX_NAME in plan_text, f"query plan doesn't mention the new index: {plan_text}"
     conn.close()
+
+
+# US-62 (2026-08-26, v4.9.85): two ContextLinesWorker threads, each with its
+# own connection to the SAME on-disk database (exactly how production
+# actually calls this -- see context_lines_worker.py), used to both pay the
+# full index-build cost when their row clicks landed close together, because
+# each one's cheap sqlite_master pre-check could pass before the other had
+# committed. Confirmed directly from Gal's own live logscan.log: the same
+# index built twice back to back, ~0.2s apart, each logged at ~214.5-214.7s.
+# These tests confirm the new per-db-path lock actually prevents the SECOND
+# concurrent caller from ever reaching CREATE INDEX at all, rather than just
+# trusting the (already-tested) "IF NOT EXISTS" no-crash behavior above.
+
+
+def test_context_lines_index_lock_is_shared_across_connections_to_the_same_db_path(tmp_path):
+    db_path = str(tmp_path / "shared_lock.db")
+    conn_a = schema.connect(db_path)
+    conn_b = schema.connect(db_path)
+    try:
+        assert schema._context_lines_index_lock_for(conn_a) is schema._context_lines_index_lock_for(conn_b)
+    finally:
+        conn_a.close()
+        conn_b.close()
+
+
+def test_context_lines_index_lock_is_separate_for_different_db_paths(tmp_path):
+    conn_a = schema.connect(str(tmp_path / "db_a.db"))
+    conn_b = schema.connect(str(tmp_path / "db_b.db"))
+    try:
+        assert schema._context_lines_index_lock_for(conn_a) is not schema._context_lines_index_lock_for(conn_b)
+    finally:
+        conn_a.close()
+        conn_b.close()
+
+
+def test_concurrent_ensure_context_lines_index_calls_build_it_only_once(tmp_path):
+    """The core US-62 regression test: two threads, two separate connections
+    to the same on-disk db, both calling ensure_context_lines_index() while
+    the FIRST one's build is still in flight -- the SECOND must never reach
+    CREATE INDEX at all (it waits on the lock, then finds the index already
+    built), not just avoid crashing.
+
+    sqlite3.Connection is an immutable C type -- monkeypatching its
+    `execute` method directly isn't possible (`monkeypatch.setattr` raises
+    TypeError). A small subclass with an instrumented `execute()`,
+    constructed via `sqlite3.connect(..., factory=...)`, gets the same
+    effect: every real call still runs against the same on-disk file
+    (schema already applied via a throwaway `schema.connect()` first), but
+    lets this test detect and delay the specific CREATE INDEX statement."""
+    db_path = str(tmp_path / "concurrent.db")
+    schema.connect(db_path).close()  # apply schema once; nothing else needed from this connection
+
+    create_index_calls = []
+
+    class _SlowConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):  # noqa: D102 - test instrumentation
+            if "CREATE INDEX IF NOT EXISTS idx_log_records_source_line" in sql:
+                create_index_calls.append(self)
+                # Simulate the real, slow build Gal's machine actually sees --
+                # long enough that a second call starting ~50ms later is
+                # guaranteed to still find this one in flight.
+                time.sleep(0.3)
+            return super().execute(sql, *args, **kwargs)
+
+    conn_a = sqlite3.connect(db_path, factory=_SlowConnection, timeout=30, check_same_thread=False)
+    conn_b = sqlite3.connect(db_path, factory=_SlowConnection, timeout=30, check_same_thread=False)
+
+    errors = []
+
+    def run(conn):
+        try:
+            schema.ensure_context_lines_index(conn)
+        except Exception as exc:  # pragma: no cover - surfaced via `errors`
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run, args=(conn_a,))
+    thread_a.start()
+    time.sleep(0.05)  # let thread_a pass its pre-check and enter the slow CREATE INDEX
+    thread_b = threading.Thread(target=run, args=(conn_b,))
+    thread_b.start()
+
+    thread_a.join(timeout=5)
+    thread_b.join(timeout=5)
+
+    assert not errors, f"ensure_context_lines_index raised: {errors}"
+    assert not thread_a.is_alive() and not thread_b.is_alive(), "a thread never finished -- possible deadlock"
+    assert len(create_index_calls) == 1, (
+        "the index was built more than once concurrently -- the per-db-path lock "
+        f"did not prevent the redundant build (CREATE INDEX executed {len(create_index_calls)} times)"
+    )
+    assert _index_exists(conn_a)
+
+    conn_a.close()
+    conn_b.close()

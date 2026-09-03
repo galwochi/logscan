@@ -89,7 +89,16 @@ from PySide6.QtCore import QThread, Signal
 
 from logscan_desktop_app._vendored_anomaly import SpikeEvent
 from logscan_desktop_app._vendored_ranking import IssueScore
-from logscan_desktop_app._vendored_storage.schema import ensure_timestamp_index
+from logscan_desktop_app._vendored_storage.schema import (
+    ensure_absence_alert_index,
+    ensure_context_lines_index,
+    ensure_query_planner_stats,
+    ensure_reference_file_index,
+    ensure_own_log_index,
+    ensure_source_timestamp_index,
+    ensure_timestamp_fallback_index,
+    ensure_timestamp_index,
+)
 from logscan_desktop_app.alert_service import Alert, AlertService
 from logscan_desktop_app.app_logging import get_logger
 from logscan_desktop_app.detection_service import DetectionService
@@ -161,6 +170,82 @@ class StartupDetectionWorker(QThread):
             # root cause. Runs BEFORE the reads below so they benefit too
             # (ranked_issues()/active_alerts() both read/sort by time).
             ensure_timestamp_index(search_service.store.connection)
+            # v4.9.73 (AC per Gal: search: 2000/22650 matches in 4.126s,
+            # growing to 7.727s as his live conn.log import grew the table
+            # -- his own default Log Explorer view, `severity:n/a or
+            # severity:unknown`): same lazy, off-main-thread, run-on-every-
+            # startup-just-in-case placement as ensure_timestamp_index()
+            # right above -- see ensure_reference_file_index()'s own
+            # docstring for the full root cause/fix and its one disclosed,
+            # self-correcting gap.
+            ensure_reference_file_index(search_service.store.connection)
+            # US-77 (2026-09-02, AC per Gal: "its seems that the search in
+            # log explorer doesn't work correctly..."): same lazy,
+            # off-main-thread, run-on-every-startup-just-in-case placement
+            # as ensure_reference_file_index() right above -- see
+            # ensure_timestamp_fallback_index()'s own docstring for the
+            # full root cause/fix. Runs before the timestamps_for_volume()
+            # calls below so Dashboard's own aggregates benefit too.
+            ensure_timestamp_fallback_index(search_service.store.connection)
+            # US-81 (2026-09-02, AC per Gal: screenshot of Log Explorer's
+            # default view showing 18 straight rows all from logscan.log
+            # itself): same lazy, off-main-thread, run-on-every-startup-
+            # just-in-case placement as ensure_timestamp_fallback_index()
+            # right above -- see ensure_own_log_index()'s own docstring
+            # for the full root cause/fix.
+            ensure_own_log_index(search_service.store.connection)
+            # US-80 (2026-09-02, AC per Gal: a real logscan.log + screenshot
+            # showing "Showing 0 of at least 50,000 matching records" for a
+            # Source-filtered search): same lazy, off-main-thread, run-on-
+            # every-startup-just-in-case placement as
+            # ensure_timestamp_fallback_index() right above -- see
+            # ensure_source_timestamp_index()'s own docstring for the full
+            # root cause/fix (SearchService._per_source_bounded_search()).
+            ensure_source_timestamp_index(search_service.store.connection)
+            # 2026-08-25 (Gal's real logscan.log at ~11M records: a broad
+            # severity search took 631.615s, which in turn stalled the
+            # concurrent add_records() WAL checkpoint for almost the same
+            # duration): same lazy, off-main-thread, run-once bootstrap as
+            # the two calls above -- see ensure_query_planner_stats()'s
+            # own docstring for the full root cause/fix.
+            ensure_query_planner_stats(search_service.store.connection)
+            # 2026-08-29 (Gal's real logscan.log: a still-running
+            # Event_traces.csv import stalled for 43.668s -- "add_records:
+            # WAL checkpoint after large insert finished in 43.668s" --
+            # timed almost exactly against "ensure_context_lines_index:
+            # built idx_log_records_source_line in 51.179s" logged 15s
+            # later. Root cause, confirmed by reading the code:
+            # idx_log_records_source_line was, until now, built lazily --
+            # ONLY the first time a row is ever clicked for its surrounding
+            # context (ContextLinesWorker -> ensure_context_lines_index(),
+            # see that function's own docstring). Building it over an
+            # already-multi-million-row table is one long, uninterrupted
+            # write transaction; SQLite allows only one writer at a time
+            # for the whole database file, so a concurrently-running
+            # import's own commit/checkpoint has to wait behind it if the
+            # two happen to collide -- exactly what these two log lines
+            # show. Same lazy, off-main-thread, run-once bootstrap as the
+            # three calls above -- moving it here means it's built here,
+            # at startup, the same way idx_log_records_timestamp/
+            # idx_log_records_is_reference_file already are, so by the
+            # time a user is actively importing AND clicking rows, this
+            # exact collision can no longer happen (the index is already
+            # there). Every install after its first post-upgrade startup
+            # pays nothing here -- ensure_context_lines_index()'s own
+            # `sqlite_master` pre-check is a cheap, near-instant read.
+            ensure_context_lines_index(search_service.store.connection)
+            # 2026-08-31 (Gal's real logscan.log, a SECOND capture taken
+            # after the latest_ingested_at_by_source() N+1 fix was already
+            # on his machine): `latest_ingested_at_by_source: 35 sources
+            # in 149.839s`, dragging a single AlertsEvaluateWorker cycle
+            # out to 186.283s, with no concurrent ingest running at the
+            # time -- so the N+1 fix alone wasn't the whole story; the
+            # single batched query itself needed a real covering index.
+            # Same lazy, off-main-thread, run-once bootstrap as the four
+            # calls above -- see ensure_absence_alert_index()'s own
+            # docstring (schema.py) for the full EXPLAIN QUERY PLAN
+            # root-cause and the synthetic-benchmark speedup it measured.
+            ensure_absence_alert_index(search_service.store.connection)
             detection_service = DetectionService(search_service)
             ranked_result = detection_service.ranked_issues()
             alerts_result = detection_service.active_alerts()

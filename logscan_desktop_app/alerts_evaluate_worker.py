@@ -24,7 +24,24 @@ the old synchronous `evaluate()` call.
 
 Own SQLite connection (same pattern as every other worker here) -- cannot
 reuse AlertsView's existing `alert_service`/`search_service`, both of
-which belong to the UI thread."""
+which belong to the UI thread.
+
+Through v4.9.115, `AlertsView` consumed this worker via a nested
+`QEventLoop` that blocked `_rebuild()` (by way of the old
+`_fetch_live_evaluation()`) until a result was ready -- kept the window
+responsive (repaints, accepts input) while it waited, but `_rebuild()`
+itself, and every caller of it, still didn't return until the evaluate()
+pass actually finished.
+
+v4.9.116 (2026-09-01, US-73 part 2, per Gal: "we just need to make the UI
+responsive anytime with no relation to backend actions"): `AlertsView` now
+consumes this worker the same genuinely-async way `explorer_view.py`'s
+`_start_search()` consumes `SearchWorker` -- `_start_evaluate()` connects
+`finished_ok`/`error` to handlers that call `_finish_evaluate()` whenever
+this thread actually gets there, and returns immediately after
+`worker.start()`. Nothing about this worker itself changed -- it still
+just runs one evaluate() pass on its own connection and emits one of two
+signals -- only how the caller waits on it did."""
 
 from __future__ import annotations
 
@@ -62,7 +79,15 @@ class AlertsEvaluateWorker(QThread):
         started = time.perf_counter()
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False added 2026-08-24 (US-40 part 4) --
+            # same fix, same reasoning, same live evidence as
+            # dashboard_rebuild_worker.py's and alert_action_worker.py's
+            # own 2026-08-24 comments: this worker opens a brand-new
+            # connection every time Alert Center is shown/refreshed,
+            # exactly the ephemeral-per-UI-action shape that produced a
+            # real, evidenced WAL-checkpoint collision with add_records()'s
+            # own post-insert checkpoint in Gal's live logscan.log.
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             detection_service = DetectionService(search_service)
             alert_service = AlertService(search_service, detection_service)
             newly_created = alert_service.evaluate()

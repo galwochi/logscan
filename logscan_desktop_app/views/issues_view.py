@@ -33,7 +33,7 @@ import os
 from datetime import datetime
 from typing import List, Optional
 
-from PySide6.QtCore import QEventLoop, Qt, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
 
 from logscan_desktop_app._vendored_ranking import IssueScore
@@ -125,6 +125,18 @@ class IssuesView(QWidget):
         # construction (before any `countChanged` signal could have been
         # connected yet -- see main_window.py's `_wire_nav_badge()`).
         self.current_count = 0
+        # US-84 (2026-09-03, real evidence -- see _rebuild()'s own updated
+        # docstring for the full root-cause writeup): same reentrancy-guard
+        # pair as AlertsView's `_evaluating`/`_rebuild_pending`
+        # (v4.9.37/v4.9.116) and DashboardView's identical US-84
+        # conversion -- coalesces any rebuild trigger that lands while one
+        # is already in flight into exactly one follow-up rebuild with the
+        # latest data, instead of letting it start a second, nested one.
+        self._rebuilding = False
+        self._rebuild_pending = False
+        # Live reference to the in-flight RankedIssuesWorker, same
+        # purpose/precedent as ExplorerView's `_current_search_worker`.
+        self._current_ranked_issues_worker = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -170,33 +182,124 @@ class IssuesView(QWidget):
         )
 
     def _rebuild(self) -> None:
-        self.detail_panel.setVisible(False)
-        self.issues_list.clear()
-
+        # US-84 (2026-09-03, real evidence, per Gal: three routine-
+        # monitoring py-spy dumps he sent unprompted). Through v4.9.128,
+        # `_fetch_ranked_issues()` below blocked this method via a nested
+        # `QEventLoop` -- which does keep Qt processing paint/input
+        # events, but a nested loop pumping events also lets a QUEUED
+        # "next file finished ingesting" signal get processed WHILE this
+        # method is still waiting on its own worker, reentering
+        # `_rebuild()` from inside that same nested loop. A live py-spy
+        # dump caught exactly that: the main thread's call stack five
+        # `_rebuild`-family frames deep across Dashboard/Explorer/Issues,
+        # each waiting on its OWN background worker, stacked instead of
+        # queued (see claude/us-84-dashboard-rebuild-slowness-notes.md).
+        #
+        # This exact class of bug, and this exact fix, already has two
+        # precedents in this codebase: AlertsView's `_rebuild()`
+        # (v4.9.37/v4.9.116) and ExplorerView's `_run_search()` (v4.9.116,
+        # whose own comment discloses a real py-spy dump once caught SIX
+        # nested search QEventLoops stacked this same way). This view and
+        # DashboardView were the two `_rebuild()`s left on the older,
+        # blocking shape -- both converted together under US-84, following
+        # the identical pattern: `_rebuild()` now only ever decides what
+        # to do NEXT and returns immediately; `self._rebuilding`/
+        # `self._rebuild_pending` guard against a second worker ever
+        # starting while one is already in flight, coalescing any trigger
+        # that lands in the meantime into exactly one follow-up rebuild
+        # once the in-flight one finishes -- `_finish_rebuild()` below is
+        # where that follow-up, and the actual list rendering, now
+        # happens.
         if not self._has_real_data():
+            self.detail_panel.setVisible(False)
+            self.issues_list.clear()
             self._render_placeholder()
+            return
+
+        if self._rebuilding:
+            self._rebuild_pending = True
             return
 
         if self._seed_ranked is not None:
             # First render only -- see __init__'s `initial_ranked` docstring.
             ranked, truncated = self._seed_ranked
             self._seed_ranked = None
-        else:
-            # v4.9.21 (AC per Gal: "we need to find a solution for the
-            # long time waiting for db savings to finish till the UI
-            # return to be responsive"): this call used to run
-            # synchronously here on every `IngestedStore.resultsChanged`,
-            # the same clustering/ranking work `StartupDetectionWorker`
-            # already proved worth backgrounding for the one-time startup
-            # read. Backgrounded here the same way, via
-            # `_fetch_ranked_issues()`.
-            result = self._fetch_ranked_issues()
-            if result is None:
-                # Background computation failed (logged in
-                # _fetch_ranked_issues()) -- leave whatever was already on
-                # screen rather than clear the list down to nothing.
-                return
-            ranked, truncated = result
+            self._finish_rebuild((ranked, truncated), fetch_failed=False)
+            return
+
+        self._rebuilding = True
+        self._start_fetch_ranked_issues()
+
+    def _start_fetch_ranked_issues(self) -> None:
+        # Same ":memory:" bypass every other worker call site in this
+        # project uses -- a worker thread opening its own connection to
+        # ":memory:" would see a separate, empty database. Production
+        # never hits this; only tests use ":memory:". Still synchronous by
+        # design (no thread involved at all), but now also routes through
+        # `_finish_rebuild()` like every other exit.
+        if self._search_service.db_path == ":memory:":
+            result = self._detection_service.ranked_issues()
+            self._finish_rebuild(result, fetch_failed=False)
+            return
+
+        # US-84 (2026-09-03): genuinely non-blocking now, same conversion
+        # as AlertsView's `_start_evaluate()`/ExplorerView's
+        # `_start_search()`/DashboardView's `_start_live_fetch()` -- the
+        # worker is started and this method returns immediately;
+        # `_on_ok`/`_on_error` below (connected to the worker's signals)
+        # are what actually finish the rebuild, whenever the background
+        # thread gets there, via `_finish_rebuild()`.
+        worker = RankedIssuesWorker(self._search_service.db_path, self)
+
+        def _on_ok(result) -> None:
+            self._finish_rebuild(result, fetch_failed=False)
+
+        def _on_error(message: str) -> None:
+            logger.warning(
+                "Issues: background ranked_issues() failed unexpectedly (%s) -- leaving previous view unchanged",
+                message,
+            )
+            self._finish_rebuild(None, fetch_failed=True)
+
+        worker.finished_ok.connect(_on_ok)
+        worker.error.connect(_on_error)
+        # Same "fire and forget" QThread shape as ExplorerView's
+        # _start_search()/AlertsView's _start_evaluate() -- nothing after
+        # start() below ever touches `worker` again, so
+        # `finished -> deleteLater()` is safe here too.
+        worker.finished.connect(worker.deleteLater)
+        self._current_ranked_issues_worker = worker
+        worker.start()
+
+    def _finish_rebuild(self, result, fetch_failed: bool) -> None:
+        """Shared completion path for every rebuild exit -- the seeded
+        first-render case, the `:memory:` synchronous test path, and
+        every real-worker outcome (success/failure) all funnel through
+        here exactly once (see `_rebuild()`'s own US-84 docstring for
+        why). Renders the issues list, then loops back into another
+        `_rebuild()` if a new trigger landed while this one was still in
+        flight -- the same "latest data always wins, never stacks"
+        contract this project's other converted `_rebuild()`s (AlertsView,
+        DashboardView, ExplorerView's `_run_search()`) already provide,
+        now trivial since `_rebuild()` always returns immediately: there
+        is no stack frame for a follow-up call to pile onto."""
+        self._rebuilding = False
+
+        if fetch_failed:
+            # Background computation failed (already logged in
+            # _start_fetch_ranked_issues()'s _on_error) -- leave whatever
+            # was already on screen rather than clear the list down to
+            # nothing. Deliberately does NOT touch self._seed_ranked -- an
+            # unconsumed seed stays available for the next successful
+            # rebuild.
+            if self._rebuild_pending:
+                self._rebuild_pending = False
+                self._rebuild()
+            return
+
+        self.detail_panel.setVisible(False)
+        self.issues_list.clear()
+        ranked, truncated = result
         self.current_count = len(ranked)
         self.countChanged.emit(self.current_count)
         self.title.setText(f"Issues ({len(ranked)})")
@@ -223,44 +326,9 @@ class IssuesView(QWidget):
             self.issues_list.addItem(item)
             self.issues_list.setItemWidget(item, row)
 
-    def _fetch_ranked_issues(self):
-        # Same ":memory:" bypass every other worker call site in this
-        # project uses -- a worker thread opening its own connection to
-        # ":memory:" would see a separate, empty database. Production
-        # never hits this; only tests use ":memory:".
-        if self._search_service.db_path == ":memory:":
-            return self._detection_service.ranked_issues()
-
-        worker = RankedIssuesWorker(self._search_service.db_path, self)
-        outcome: dict = {}
-        loop = QEventLoop(self)
-
-        def _on_ok(result) -> None:
-            outcome["result"] = result
-            loop.quit()
-
-        def _on_error(message: str) -> None:
-            outcome["error"] = message
-            loop.quit()
-
-        worker.finished_ok.connect(_on_ok)
-        worker.error.connect(_on_error)
-        worker.start()
-        loop.exec()
-        # Same explicit-deleteLater()-after-wait() ordering as every other
-        # worker call site in this project -- see explorer_view.py's
-        # _run_search_uninstrumented() v4.9.12 writeup for the exact
-        # crash this avoids.
-        worker.wait()
-        worker.deleteLater()
-
-        if "error" in outcome:
-            logger.warning(
-                "Issues: background ranked_issues() failed unexpectedly (%s) -- leaving previous view unchanged",
-                outcome["error"],
-            )
-            return None
-        return outcome["result"]
+        if self._rebuild_pending:
+            self._rebuild_pending = False
+            self._rebuild()
 
     def _render_placeholder(self) -> None:
         self.current_count = TOTAL_ISSUE_COUNT

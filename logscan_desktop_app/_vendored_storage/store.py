@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional
@@ -67,9 +68,17 @@ class LogStore:
     MAX_AGE_DAYS = 30
     MIN_FREE_DISK_BYTES = 5 * 1024 ** 3  # 5GB
 
-    def __init__(self, db_path: str, disk_free_bytes_fn: Optional[Callable[[], int]] = None):
+    def __init__(
+        self,
+        db_path: str,
+        disk_free_bytes_fn: Optional[Callable[[], int]] = None,
+        check_wal_bloat: bool = True,
+    ):
         self.db_path = db_path
-        self._conn = connect(db_path)
+        # check_wal_bloat: 2026-08-24 -- just threads schema.connect()'s own
+        # new parameter through; see that function's docstring for the full
+        # writeup. Defaults to True, i.e. unchanged pre-existing behavior.
+        self._conn = connect(db_path, check_wal_bloat=check_wal_bloat)
         # Injectable so tests (and any future "which volume?" config) don't depend on the
         # real filesystem's free space -- defaults to the actual disk holding the DB file.
         self._disk_free_bytes_fn = disk_free_bytes_fn or self._real_disk_free_bytes
@@ -132,8 +141,28 @@ class LogStore:
         good records. Also broadened to sqlite3.Error for the same reason
         -- any other single-row constraint/type problem should be
         isolated the same way, not propagate up through insert_many() ->
-        add_records() -> _on_worker_finished() and abort mid-file."""
-        import time
+        add_records() -> _on_worker_finished() and abort mid-file.
+
+        Second disclosed deviation on this method (added 2026-08-25, US-40
+        part 6): `import time` used to sit HERE, inside the function body,
+        instead of at module level -- meaning it ran on every single call,
+        i.e. once per record. insert_many()'s loop (below) calls this once
+        per row with no batching, so a 20,000-record chunk paid for
+        20,000 real passes through Python's import machinery, not one.
+        A live py-spy dump Gal captured on his machine (2026-08-25, while
+        running 3-4 concurrent imports) caught a worker thread
+        `active+gil` stuck inside CPython's own import loader, called
+        directly from this line, while other ingest worker threads sat
+        `idle` inside their own concurrent `_insert_row` calls -- i.e.
+        genuine cross-thread contention on the import system's per-module
+        lock, repeated thousands of times per chunk, which is exactly the
+        kind of thing that can make the GIL bounce around and the UI feel
+        intermittently unresponsive under concurrent-import load. `time`
+        is now imported once at module level like every other import in
+        this file -- zero behavior change, just removes a redundant,
+        contended import-machinery call from the hottest loop in the
+        whole ingestion path."""
+        record_tags = list(record.tags)
         params = (
             record.id,
             record.timestamp.isoformat() if getattr(record, "timestamp", None) else None,
@@ -142,7 +171,7 @@ class LogStore:
             record.logger,
             record.message,
             record.stack_trace,
-            json.dumps(list(record.tags)),
+            json.dumps(record_tags),
             record.raw_line,
             record.format,
             json.dumps(list(record.redacted_fields)),
@@ -150,14 +179,46 @@ class LogStore:
             record.line_number,
             record.ingested_at,
             stored_at if stored_at is not None else time.time(),
+            # is_reference_file (v4.9.73): kept in sync with the tags JSON
+            # array at write time -- see schema.py's
+            # ensure_reference_file_index() for the full root-cause/fix
+            # writeup (the query-speed problem this solves). A record can
+            # only ever arrive here already carrying the "reference_file"
+            # tag via ingest_pipeline.py's own non-streaming all-or-nothing
+            # check (the streaming path tags AFTER the fact instead --
+            # see retag_source_as_reference_file() below, which keeps this
+            # column in sync for that path too).
+            1 if "reference_file" in record_tags else 0,
+            # is_timestamp_fallback (US-77, 2026-09-02): same
+            # kept-in-sync-at-write-time pattern as is_reference_file just
+            # above -- see schema.py's ensure_timestamp_fallback_index()
+            # for the full root-cause/fix writeup (fallback-timestamped
+            # rows flooding Log Explorer's "latest" ranking). Unlike
+            # is_reference_file, a record can only ever arrive here with
+            # (or without) the "timestamp_fallback" tag already decided --
+            # normalizer.py always sets it inline, before the record ever
+            # reaches storage, so there's no equivalent streaming
+            # after-the-fact retag path to also keep in sync (contrast
+            # retag_source_as_reference_file() below).
+            1 if "timestamp_fallback" in record_tags else 0,
+            # is_own_log (US-81, 2026-09-02): same kept-in-sync-at-write-time
+            # pattern as is_timestamp_fallback just above -- see schema.py's
+            # ensure_own_log_index() for the full root-cause/fix writeup
+            # (LogScan's own operational log permanently winning the
+            # "latest" ranking while the app is running). Same as
+            # timestamp_fallback, normalizer.py always decides "own_log"
+            # inline, before a record ever reaches storage -- no equivalent
+            # streaming after-the-fact retag path needed here either.
+            1 if "own_log" in record_tags else 0,
         )
         try:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO log_records
                     (id, timestamp, severity, source, logger, message, stack_trace, tags,
-                     raw_line, format, redacted_fields, file_offset, line_number, ingested_at, stored_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     raw_line, format, redacted_fields, file_offset, line_number, ingested_at, stored_at,
+                     is_reference_file, is_timestamp_fallback, is_own_log)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 params,
             )
@@ -266,10 +327,20 @@ class LogStore:
         Returns the number of rows actually updated (0 is a normal,
         harmless outcome -- e.g. every row already had the tag, or
         `source` matched no rows at all)."""
+        # is_reference_file (v4.9.73) set alongside the tags JSON update in
+        # the SAME statement -- see schema.py's ensure_reference_file_index()
+        # for the full root-cause/fix writeup this keeps in sync with. Must
+        # stay in this one UPDATE, not a second follow-up statement: a
+        # second statement would be a second, separately-committable write
+        # that could observably diverge from the first under a crash
+        # between them, reintroducing exactly the "row-store and index
+        # silently drift apart" failure mode this package's own module
+        # docstring says triggers are used to avoid elsewhere.
         cur = self._conn.execute(
             """
             UPDATE log_records
-            SET tags = json_insert(tags, '$[#]', 'reference_file')
+            SET tags = json_insert(tags, '$[#]', 'reference_file'),
+                is_reference_file = 1
             WHERE source = ?
               AND NOT EXISTS (
                   SELECT 1 FROM json_each(log_records.tags) WHERE json_each.value = 'reference_file'

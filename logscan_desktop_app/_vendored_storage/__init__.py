@@ -139,10 +139,58 @@ the full reasoning.
 Everything else in this package (store.py, and the rest of schema.py) is
 untouched.
 
+An eighth deliberate, disclosed deviation (added 2026-08-24, v4.9.72 --
+missed here at the time, backfilled into this list now): `schema.py`'s
+`connect()` gained the FTS5 `automerge` tuning fix (a persistent,
+whole-database-file config write, same read-first-write-once idiom as
+the auto_vacuum/schema_version checks already in this function) -- see
+that fix's own extensive comment right above `_FTS_AUTOMERGE_TARGET` in
+schema.py for the full root cause (periodic multi-second CPU-bound FTS5
+segment-merge spikes during Gal's real ~2.7GB Zeek conn.log import) and
+benchmark evidence.
+
+A ninth deliberate, disclosed deviation (added 2026-08-24, same day):
+`connect()` also gained a new `check_wal_bloat: bool = True` parameter --
+purely additive, default preserves the exact prior (always-checkpoint)
+behavior. Lets the four PURE-READ, opened-and-closed-every-UI-action
+workers (search_worker.py, context_lines_worker.py,
+distinct_sources_worker.py, ranked_issues_worker.py) pass `False`,
+avoiding a real, evidenced WAL-checkpoint collision against
+`add_records()`'s own concurrent post-insert checkpoint during a live
+import -- see `connect()`'s own docstring for the full writeup.
+
+A tenth deliberate, disclosed deviation (added 2026-08-24, v4.9.73, AC
+per Gal, "please proceed with the fixes" -- one of four deferred items
+from a live-monitored session of his real ~2.7GB Zeek conn.log import):
+fixes the `severity:N/A or severity:unknown` search slowdown (his own
+default Log Explorer view; real logscan.log showed this growing from
+4.1s to 174s+ as his live import grew the table past ~5.8M rows).
+`store.py`'s `LogStore` gained a new, real, indexed `is_reference_file`
+column on `log_records` -- purely additive, every existing column/method
+unchanged. `connect()` now unconditionally (but cheaply -- an O(1)
+metadata-only `ALTER TABLE ... ADD COLUMN`, safe on the startup path)
+ensures the column exists; the expensive one-time backfill (existing
+rows) and index build stay lazy, in schema.py's new
+`ensure_reference_file_index()`, called only from background-thread
+workers -- same "never run an O(n) operation synchronously on the
+startup path" precedent v4.9.14/v4.9.17 already established for
+`idx_log_records_source_line`/`idx_log_records_timestamp`.
+`store.py`'s `_insert_row()` and `retag_source_as_reference_file()` both
+keep the new column in sync at write time. See `ensure_reference_file_
+index()`'s own docstring (schema.py) and `_vendored_query/compiler.py`'s
+`_REFERENCE_FILE_TAG_SQL` comment for the full root cause (an
+`EXISTS(json_each(tags))` predicate can never be indexed, which poisoned
+an otherwise-indexed OR into a full table scan) and the one disclosed,
+self-correcting gap this fix carries (a brief post-upgrade window before
+the one-time backfill completes).
+
+Everything else in this package (store.py, and the rest of schema.py) is
+untouched.
+
 Do not hand-edit these files further without disclosing it here the same
 way. Re-vendor from `logscan_storage` rather than patching these copies
 independently if the schema/store API changes upstream -- if you do,
-carry all seven fixes above forward, since upstream US-07 does not have
+carry all ten fixes above forward, since upstream US-07 does not have
 any of them yet. See `search_service.py` for the thin app-level wrapper
 that actually uses this (same pattern as `ingest_pipeline.py` wrapping
 `_vendored_ingestion/`).

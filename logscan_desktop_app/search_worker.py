@@ -10,15 +10,22 @@ under WAL mode" pattern: this worker cannot reuse ExplorerView's existing
 `search_service` (it belongs to the UI thread), so it opens its own,
 connected to the same on-disk db_path, entirely within `run()`.
 
-Unlike those two workers, ExplorerView does NOT consume this worker's
-result via a queued/async callback -- see explorer_view.py's
-`_run_search_uninstrumented()` for why: it runs a nested `QEventLoop`
-that blocks the CALLER (keeping `_run_search()`'s existing synchronous
-return-after-results contract every existing test already depends on)
-while still processing Qt's event loop underneath, so the window stays
-responsive (repaints, accepts input) for the search's whole duration
-instead of freezing. The nested loop is what actually fixes the
-"(Not Responding)" symptom; this worker is just what it's waiting on."""
+Through v4.9.115, ExplorerView consumed this worker's result via a
+nested `QEventLoop` that blocked the caller until a result was ready --
+kept the window responsive (repaints, accepts input) while it waited,
+but the calling method itself, and every caller of it, still didn't
+return until the search actually finished.
+
+v4.9.116 (2026-08-31, US-73 part 1, per Gal: "we just need to make the
+UI responsive anytime with no relation to backend actions"): ExplorerView
+now consumes this worker the same way add_logs_view.py's IngestWorker
+always has -- a genuine queued/async callback. `explorer_view.py`'s
+`_start_search()` connects `finished_ok`/`query_error`/`error` to
+handlers that finish the search whenever this thread actually gets
+there, and returns immediately after `worker.start()`. Nothing about
+this worker itself changed -- it still just runs one `search()` call on
+its own connection and emits one of three signals -- only how the caller
+waits on it did."""
 
 from __future__ import annotations
 
@@ -47,7 +54,13 @@ class SearchWorker(QThread):
     def run(self) -> None:  # noqa: D102 -- QThread override
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False (2026-08-24): see schema.connect()'s
+            # own docstring for the full writeup -- this is a pure-read,
+            # opened-and-closed-every-search connection, and proactively
+            # checkpointing a possibly-bloated WAL here was real,
+            # evidenced contention against add_records()'s own concurrent
+            # checkpoint, not this call's job.
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             result = search_service.search(**self._params)
         except QueryError as exc:
             self.query_error.emit(str(exc))

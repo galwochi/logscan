@@ -8,6 +8,7 @@ Run with: python -m pytest tests/test_alert_service.py -v
 
 from datetime import datetime, timedelta, timezone
 
+from logscan_desktop_app import detection_service
 from logscan_desktop_app.alert_rules import ABSENCE, NEW_ERROR_TYPE, SPIKE, THRESHOLD, AlertRule
 from logscan_desktop_app.alert_service import STATUS_ACKNOWLEDGED, STATUS_RESOLVED, STATUS_TRIGGERED, AlertService
 from logscan_desktop_app.detection_service import DetectionService
@@ -172,7 +173,13 @@ def test_new_error_type_fires_once_per_signature_then_never_again(tmp_path):
     assert alerts.list_alert_history()[0].status == STATUS_RESOLVED
 
 
-def test_new_error_type_fires_separately_for_a_genuinely_different_signature(tmp_path):
+def test_new_error_type_fires_separately_for_a_genuinely_different_signature(tmp_path, monkeypatch):
+    # US-84 part 3 (2026-09-03): zero out the shared detection cache's
+    # count tolerance -- this test's whole point is that the SECOND
+    # file's genuinely different signature is picked up by the very next
+    # evaluate() call, which "close enough" reuse over the one-record
+    # drift between the two ingests would otherwise mask.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
     search, alerts = _new_service(tmp_path)
     for rule in alerts.list_rules():
         rule.enabled = rule.rule_type == NEW_ERROR_TYPE
@@ -240,6 +247,42 @@ def test_absence_does_not_fire_for_a_source_that_was_recently_active(tmp_path):
 
     created = alerts.evaluate(now=datetime.now(timezone.utc))
     assert created == []
+
+
+def test_absence_with_no_configured_source_distinguishes_quiet_from_active_sources(tmp_path):
+    """UI-freeze fix, 2026-08-31: _evaluate_absence() now gets every
+    source's latest ingested_at from one batched query
+    (search_service.latest_ingested_at_by_source()) instead of looping
+    latest_ingested_at() once per source. Real evidence this refactor
+    needs a real regression test, not just the batched-query unit test
+    on its own: with TWO distinct sources, only the genuinely-quiet one
+    should ever fire, exactly as the old one-query-per-source loop did."""
+    search, alerts = _new_service(tmp_path)
+    for rule in alerts.list_rules():
+        rule.enabled = rule.rule_type == ABSENCE
+        if rule.rule_type == ABSENCE:
+            rule.params = {"source": None, "silence_minutes": 60}
+        alerts.update_rule(rule)
+
+    _ingest(search, tmp_path, "quiet.log", [_log_line(BASE, "INFO", "still here")])
+    _ingest(search, tmp_path, "active.log", [_log_line(BASE, "INFO", "just happened")])
+
+    # Backdate quiet.log's own ingested_at well past the threshold while
+    # leaving active.log's real (just-now) ingested_at alone -- a direct
+    # DB update is the simplest way to get two sources into genuinely
+    # different silence states without sleeping the test for an hour.
+    quiet_source = str(tmp_path / "quiet.log")
+    old_ts = datetime.now(timezone.utc).timestamp() - 3 * 3600
+    search.store.connection.execute(
+        "UPDATE log_records SET ingested_at = ? WHERE source = ?", (old_ts, quiet_source)
+    )
+    search.store.connection.commit()
+
+    created = alerts.evaluate(now=datetime.now(timezone.utc))
+    assert len(created) == 1
+    assert created[0].rule_type == ABSENCE
+    assert "quiet.log" in created[0].description
+    assert "active.log" not in created[0].description
 
 
 def test_absence_never_fires_for_a_source_with_zero_records(tmp_path):

@@ -365,6 +365,63 @@ LOG_FORMATS_ROUND3 = [
         r"^(?P<timestamp>\d{2}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})\s+"
         r"(?P<level>TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+"
         r"(?P<logger>\S+):\s?(?P<message>.*)$")),
+    # HDFS V2 (log4j default ConversionPattern, no [thread] bracket) --
+    # US-69 follow-up, 2026-08-31. Gal asked to "support severity in
+    # HDFS datanode_mesos files"; after one round covering a single
+    # no-timestamp-at-all line (see hdfs_datanode_namenode_log above),
+    # he pasted two much larger real excerpts labeled "HDFS V2 sample"
+    # and "another sample from the same log file", e.g.:
+    #   2015-12-03 14:37:47,618 INFO org.apache.hadoop.hdfs.server.
+    #   datanode.DataNode: registered UNIX signal handlers for
+    #   [TERM, HUP, INT]
+    #   2016-10-06 19:12:21,009 INFO org.apache.hadoop.hdfs.server.
+    #   datanode.fsdataset.impl.FsDatasetAsyncDiskService: Deleted
+    #   BP-108841162-10.10.34.11-1440074360971 blk_1075164904_1424080
+    #   file /opt/hdfs/data/.../blk_1075164904
+    # Same underlying DataNode/logger family as hdfs_datanode_namenode_
+    # log above (some of it literally the same FsDatasetAsyncDiskService
+    # logger), but with a real "YYYY-MM-DD HH:MM:SS,mmm LEVEL logger:
+    # message" shape -- log4j's default ConversionPattern with no
+    # "[thread]" bracket between LEVEL and logger, i.e. the exact same
+    # "no thread bracket" situation spark_log4j_slash_timestamp
+    # documents just above (kept as its own format for the same reason:
+    # making log4j_style_level_bracket_thread's own thread bracket
+    # optional would risk that pattern swallowing lines it shouldn't).
+    # Verified against the real code before writing this: every one of
+    # these lines previously fell through to format="unrecognized"/
+    # UNKNOWN (confirmed by running Gal's real excerpt through
+    # ingest_file() directly), AND confirmed that adding this shape
+    # directly onto hdfs_datanode_namenode_log's own regex instead (as a
+    # further optional-timestamp branch there) never actually matched --
+    # skybox_timestamp_msg's generic "TIMESTAMP message" catch-all,
+    # which is earlier in this list, claims lines with this timestamp
+    # shape first. Placed here (right after the two other "no thread
+    # bracket, ISO-ish timestamp, LEVEL logger: message" formats) so it
+    # gets first crack ahead of that catch-all, same placement reasoning
+    # zookeeper_dash_level_bracket_context's own comment documents
+    # above. Severity comes purely from the real `level` token via the
+    # generic _SEVERITY_ALIASES table -- no format-specific severity
+    # code needed, same as hdfs_datanode_namenode_log.
+    #
+    # The real "HDFS V2 sample" excerpt also included a classic Hadoop
+    # daemon startup banner (a "STARTUP_MSG:" header line followed by a
+    # "/****.../STARTUP_MSG:   host = .../****.../" multi-line block) --
+    # see parser_layer.py's _CONTINUATION_PATTERNS for the matching fix
+    # that keeps that whole block as ONE record instead of fragmenting
+    # it into several bogus unrecognized ones (same bug class as the
+    # Kryo/Container-killed/Thread-dump continuation fixes already in
+    # this project).
+    #
+    # Honest disclosure: based on real pasted excerpts, not a complete
+    # uploaded file -- same "representative sample" caveat as every
+    # other format in this file added the same way. Worth re-checking
+    # against a real, complete HDFS V2/datanode_mesos file if Gal can
+    # share one, especially for a level other than INFO or a logger name
+    # shape not seen in either sample so far.
+    ("hdfs_v2_log4j_style_no_thread", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+"
+        r"(?P<level>TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\s+"
+        r"(?P<logger>\S+):\s?(?P<message>.*)$")),
     # HPC cluster event log (Gal: "New issue with hpc.log", then pasted real
     # sample lines rather than a file upload, since uploading the actual
     # HPC.log failed on his end). Shape: a public-dataset-style
@@ -807,6 +864,94 @@ LOG_FORMATS_ROUND3 = [
     #     fallback in normalizer.py, same "safely inferable from the
     #     format alone" reasoning as pfsense_filterlog's action field.
 
+    # US-49 (2026-08-23): Zeek/Bro conn.log (the connection/flow log --
+    # one line per observed network connection), per Gal: "again there is
+    # a log format that we parse as unknown to all of its log lines" ->
+    # "the file is huge conn.log" -> (after being asked what it looked
+    # like) "it seems like access rules logs". This is exactly the
+    # follow-up the zeek_modbus_data_row writeup above (US-27) explicitly
+    # predicted: "Zeek emits many other self-describing log types --
+    # conn.log, dns.log, http.log, notice.log, etc. -- using the same
+    # header framework with different columns; those are out of scope
+    # here and would need their own future US if/when Gal has real
+    # samples of them." Gal now has real samples.
+    #
+    # Real evidence: Gal pasted two batches of real data rows directly
+    # (no file upload this time, since the source file is "huge" -- his
+    # words -- so a small representative sample was requested and given
+    # instead, same "build from real evidence, not a guess" bar as every
+    # other format in this file), together ~150 real lines, all with
+    # EXACTLY 20 tab-separated fields, 0 exceptions. He did not paste the
+    # "#"-prefixed header block (his export appears to already have it
+    # stripped, or never had one), only data rows -- e.g.:
+    #   1331901000.000000	CCUIP21wTjqkj8ZqX5	192.168.202.79	50463	192.168.229.251	80	tcp	-	-	-	-	SH	-	0	Fa	1	52	1	52	(empty)
+    #   1331901000.000000	CHEt7z3AzG4gyCNgci	192.168.202.79	50465	192.168.229.251	80	tcp	http	0.010000	166	214	SF	-	0	ShADfFa	4	382	3	382	(empty)
+    #   1332001395.670000	CqwaCeANx5aZsElIa	192.168.202.79	38838	192.168.229.251	58739	tcp	-	0.010000	0	0	REJ	-	0	Sr	1	44	1	40	(empty)
+    #   1332001395.680000	C2j75z4ck0VwDefKQ5	192.168.202.79	38838	192.168.229.254	4473	tcp	-	-	-	-	S0	-	0	S	1	44	0	0	(empty)
+    #
+    # If a "#"-prefixed header block IS present in Gal's real full file,
+    # it's already handled -- zeek_modbus_meta_line's regex only checks
+    # the directive keyword (separator/fields/types/etc.), not the
+    # `#path` VALUE, so it matches conn.log's header/footer lines exactly
+    # as well as modbus.log's, with no changes needed there.
+    #
+    # Root cause of the "all of its log lines" unknown-format symptom:
+    # zeek_modbus_data_row (immediately above) requires EXACTLY 8
+    # tab-separated fields ending the line -- conn.log's real data rows
+    # have 20, so the 8th group's `[^\t]+$` can never reach end-of-line
+    # (there are 12 more real tabs still to come) and the match always
+    # fails. Every real connection row was falling straight through to
+    # format="unrecognized"/severity=UNKNOWN.
+    #
+    # Field layout (20 tab-separated columns, verified identical across
+    # every one of Gal's real pasted lines):
+    #   ts uid id.orig_h id.orig_p id.resp_h id.resp_p proto service
+    #   duration orig_bytes resp_bytes conn_state local_orig missed_bytes
+    #   history orig_pkts orig_ip_bytes resp_pkts resp_ip_bytes tunnel_parents
+    # This is Zeek/Bro's OLDER conn.log schema (no separate `local_resp`
+    # column, which later Zeek/Bro versions added after `local_orig`) --
+    # consistent with the real epoch timestamps seen (~1331901000 /
+    # ~1332001395, both March 2012), an era predating that schema change.
+    # Not a guess: the exact 20-field count and field meanings are Zeek's
+    # own long-documented, stable conn.log schema for this era, and every
+    # real line Gal pasted has exactly 20 tab-separated fields in exactly
+    # this order -- verified by hand against multiple real lines, same
+    # bar as zeek_modbus_data_row's own field-position verification.
+    ("zeek_conn_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<proto>[^\t]+)\t(?P<service>[^\t]+)\t"
+        r"(?P<duration>[^\t]+)\t(?P<orig_bytes>[^\t]+)\t(?P<resp_bytes>[^\t]+)\t(?P<conn_state>[^\t]+)\t"
+        r"(?P<local_orig>[^\t]+)\t(?P<missed_bytes>[^\t]+)\t(?P<history>[^\t]+)\t(?P<orig_pkts>[^\t]+)\t"
+        r"(?P<orig_ip_bytes>[^\t]+)\t(?P<resp_pkts>[^\t]+)\t(?P<resp_ip_bytes>[^\t]+)\t(?P<tunnel_parents>[^\t]+)$")),
+    #   - zeek_conn_data_row: one real observed connection per line, same
+    #     "no free-text message field at all" situation as
+    #     zeek_modbus_data_row -- normalizer.py rebuilds one clean,
+    #     readable message from the real captured fields rather than
+    #     falling back to the raw tab-separated line (same jumbled-tabs
+    #     problem that fix disclosed). `ts` reuses the exact same
+    #     float-epoch _parse_timestamp() fallback zeek_modbus_data_row
+    #     already added -- no normalizer.py timestamp changes needed.
+    #   - Severity: `conn_state` is Zeek's own documented, fixed,
+    #     mechanically-extractable enum describing how the connection's
+    #     TCP handshake/teardown actually went -- same "safely inferable
+    #     from the format alone" reasoning as zeek_modbus_data_row's
+    #     `exception` field / pfsense_filterlog's `action` field. Four
+    #     values are directly evidenced in Gal's real pasted lines: `SF`
+    #     (normal establishment and termination -- by far the most common
+    #     in his sample), `S0` (connection attempt seen, no reply at all
+    #     -- a real, documented "nobody answered" signal), `REJ`
+    #     (connection attempt actively rejected), and `SH` (originator
+    #     sent SYN then FIN with no SYN-ACK from the responder at all --
+    #     an incomplete/abnormal handshake). See normalizer.py's
+    #     format-scoped fallback for the actual conn_state->Severity
+    #     mapping and which values are evidenced vs. documented-only.
+    #   - `service`/`duration`/`orig_bytes`/`resp_bytes`/`local_orig`
+    #     legitimately show Zeek's own "-" (unset) marker on many real
+    #     lines (e.g. `service` is "-" whenever Zeek couldn't identify an
+    #     application protocol) -- this is real, correct Zeek output, not
+    #     a parsing gap, so these groups accept "-" like any other value
+    #     rather than requiring something more specific.
+
     # US-28 (2026-08-19): Fortinet FortiGate syslog (key=value pairs).
     # Real evidence: 3 real sample lines from complex_network_logs.txt /
     # complex_network_logs.json (Gal: "I think its of fortinet but not
@@ -1220,6 +1365,1081 @@ LOG_FORMATS.extend([
         r"(?:\[(?P<pid>\d+)\])?"
         r"(?:\s*\([^)]*\))?"
         r":\s?(?P<message>.*)$")),
+])
+
+# US-56 (2026-08-25, per Gal: real maccdc2012_fast_alert.7z upload, a Log
+# Explorer screenshot showing UNKNOWN-severity rows with ATTACK-RESPONSES-
+# style message text -- "Please open US to add support to this kind of
+# logs lines", confirmed via follow-up "the new US is about pcap logs
+# files and messages" that this is about the alert content, not real
+# binary pcap capture data). Extracted the complete real uploaded 7z
+# archive (py7zr) and verified this regex against every one of its
+# 2,750,422 real lines (17 member files, one genuinely empty) with a
+# standalone Python match-rate check before writing anything into this
+# codebase -- 2,750,422/2,750,422 matched, 0 unrecognized, same
+# "verified against the complete file, never a guess from a screenshot"
+# bar as every other format in this project.
+#
+# This is Snort/Suricata's classic "fast alert" IDS output style, one
+# alert per physical line, no continuation lines observed anywhere in
+# the real data:
+#   03/16-07:30:00.000000  [**] [1:2009358:5] ET SCAN Nmap Scripting
+#   Engine User-Agent Detected (Nmap Scripting Engine) [**]
+#   [Classification: Web Application Attack] [Priority: 1] {TCP}
+#   192.168.202.79:50465 -> 192.168.229.251:80
+#
+# Real, mechanically-extractable severity signal already on every line
+# (not guessed from the free-text message): Snort/Suricata's own
+# `Priority` field, a small closed enum with exactly 3 real values
+# across the complete file -- 1 (1,603,621 lines), 2 (526,617 lines),
+# 3 (620,184 lines) -- same "safely inferable from the format alone"
+# reasoning as pfsense_filterlog's action field / Cisco's severity
+# digit / zeek_modbus_data_row's exception field. Standard, documented
+# Snort/Suricata convention (not this project's own invention): LOWER
+# Priority number means a MORE severe alert (1 = high, 2 = medium, 3 =
+# low) -- mapped in normalizer.py to ERROR/WARN/INFO respectively. Every
+# line in this format is already a triggered IDS alert (Snort only
+# writes a fast-alert line when a rule fired), so even Priority 3 still
+# maps to a real, non-UNKNOWN severity rather than being left unknown --
+# unlike e.g. zeek_conn_data_row, there's no "nothing happened" value in
+# this enum to map to anything lower.
+#
+# Real protocol distribution across the complete file, captured for
+# completeness though not used for severity: TCP 1,890,702 / ICMP
+# 771,783 / UDP 85,654 / IPV6-ICMP 2,282 / IGMP 1 -- note IPV6-ICMP is a
+# genuinely distinct `{PROTO}` value from plain ICMP in the real data,
+# not folded together. ICMP/IPV6-ICMP/IGMP lines have no port numbers on
+# either endpoint (those protocols have no concept of a port), so the
+# trailing `SRC[:PORT] -> DST[:PORT]` text is captured as one raw
+# `endpoints` group rather than further split into separate src/dst/port
+# fields -- deliberately, since some real UDP lines in this file carry
+# IPv6 link-local addresses with embedded colons
+# (`fe80::4c3a:e571:4cfc:b70c:55060 -> ff02::c:1900`), which would make
+# a "split on the last colon for the port" rule ambiguous/wrong for
+# those lines. Splitting endpoints into real structured src/dst/port
+# fields is left as a possible future refinement, not required for
+# this story's severity-fix goal.
+#
+# No year anywhere in the timestamp (`MM/DD-HH:MM:SS.ffffff`) -- same
+# gap already handled for pfSense/Cisco IOS's own year-less BSD-style
+# timestamps (US-25, US-31). Deliberately NOT added to
+# _TIMESTAMP_FORMATS: fabricating a year would misrepresent the real
+# date, so this format's timestamp text simply fails every existing
+# _TIMESTAMP_FORMATS entry (verified none of them accidentally match
+# this shape) and falls through to the existing, pre-established
+# `timestamp_fallback` path (ingestion time + the "Inferred timestamp"
+# tag) -- an existing, working mechanism, not something new built here.
+LOG_FORMATS.extend([
+    ("snort_fast_alert", re.compile(
+        r"^(?P<timestamp>\d{2}/\d{2}-\d{2}:\d{2}:\d{2}\.\d+)\s+"
+        r"\[\*\*\]\s+"
+        r"\[(?P<gid>\d+):(?P<sid>\d+):(?P<rev>\d+)\]\s+"
+        r"(?P<message>.+?)\s+"
+        r"\[\*\*\]\s+"
+        r"\[Classification:\s*(?P<classification>[^\]]*)\]\s+"
+        r"\[Priority:\s*(?P<priority>\d+)\]\s+"
+        r"\{(?P<proto>[A-Za-z0-9_-]+)\}\s+"
+        r"(?P<endpoints>.+)$")),
+])
+
+# Added 2026-09-02 (US-76, opened earlier after a Log Explorer screenshot
+# showed UNKNOWN-severity rows from an "alert.full" file, blocked pending
+# a real sample -- same evidence bar as every format in this project, and
+# the notes doc explicitly said "needs the actual raw alert.full file").
+# Gal then uploaded 3 real files -- alert.full.maccdc2012_00013.pcap
+# (9,065,321 bytes), _00002.pcap, and _00003.pcap -- captioned "alerts
+# logs example". Despite the ".pcap" extension (and Gal's own follow-up
+# "its pcap files"), directly inspecting all 3 with `file` and by reading
+# their content confirms they are genuinely plain ASCII text, not binary
+# packet captures -- e.g. `file` reports "ASCII text" and the first bytes
+# are literally `[**] [1:399:6] ICMP Destination Unreachable...`, not a
+# pcap magic number (0xa1b2c3d4/0xd4c3b2a1). This is the SAME false-alarm
+# pattern already hit once before on this exact MACCDC2012 dataset during
+# US-56 (see that story's own real-evidence comment above: Gal's
+# follow-up "the new US is about pcap logs files and messages" confirmed
+# THAT story was about alert content too, not binary captures) -- these
+# tools most likely got their ".pcap" suffix because they were produced
+# by running Snort/Suricata against a same-named .pcap capture file and
+# the alert-output filename just kept that original stem, not because
+# the content itself is a capture.
+#
+# This is Snort/Suricata's classic multi-line "full" alert mode (as
+# opposed to snort_fast_alert's one-line "fast" mode above) -- one alert
+# is a HEADER line followed by several fixed-shape DETAIL lines, blank-
+# line separated from the next alert, e.g. (real, verbatim):
+#   [**] [1:399:6] ICMP Destination Unreachable Host Unreachable [**]
+#   [Classification: Misc activity] [Priority: 3]
+#   03/16-16:26:48.330000 192.168.202.1 -> 192.168.202.76
+#   ICMP TTL:255 TOS:0x0 ID:45501 IpLen:20 DgmLen:56
+#   Type:3  Code:1  DESTINATION UNREACHABLE: HOST UNREACHABLE
+#   ** ORIGINAL DATAGRAM DUMP:
+#   192.168.202.76:33014 -> 10.10.99.156:5060
+#   UDP TTL:127 TOS:0x0 ID:28139 IpLen:20 DgmLen:663 DF
+#   Len: 635  Csum: 41528
+#   ** END OF DUMP
+#   <blank line -- ends the alert>
+#
+# Only the FIRST line (`[**] [gid:sid:rev] message [**]`) is registered
+# here as a LOG_FORMATS pattern -- exactly the same "header line matches,
+# everything else folds in as continuation" design already used for every
+# other multi-line format in this codebase (see parser_layer.py). The
+# remaining detail lines (Classification/Priority, timestamp+addresses,
+# protocol header, TCP flags/ICMP type-code/TCP options, the optional
+# "ORIGINAL DATAGRAM DUMP" nested section, and any trailing "[Xref =>
+# ...]" reference lines -- which can appear concatenated multiple-per-
+# physical-line with no separator) are matched by a new, narrowly-scoped
+# set of continuation patterns in parser_layer.py, gated on
+# `self._open_record.format == "snort_alert_full_header"` -- deliberately
+# NOT the unconditional skybox_trace-style "treat any line as
+# continuation" override, since that would swallow the blank line that
+# has to close each alert block. See parser_layer.py's own comment for
+# the full pattern list and why each shape is needed.
+#
+# Verified against the complete concatenated content of all 3 real
+# uploaded files (337,717 total real lines, 44,735 real alert blocks):
+# this header regex matches all 44,735 header lines with 0 failures, and
+# the combined set of header + continuation patterns achieves 100% line-
+# shape coverage -- 0 unmatched lines out of 337,717 -- the same "verified
+# against the complete file, never a guess" bar as every format in this
+# project. (Confirmed via a standalone match-rate script before writing
+# any of this, same discipline as snort_fast_alert/US-56.)
+#
+# Real, mechanically-extractable severity signal (same field, same
+# convention as snort_fast_alert/US-56, reused verbatim rather than
+# re-invented): the `Priority` field on the Classification/Priority
+# continuation line, LOWER number = MORE severe. Mapped in normalizer.py
+# to ERROR/WARN/INFO for Priority 1/2/3 respectively -- see that file's
+# `snort_fast_alert` severity block, this format's block sits right next
+# to it and reuses the exact same mapping for consistency between Snort's
+# two alert output modes.
+#
+# No year anywhere in the timestamp (`MM/DD-HH:MM:SS.ffffff`, same shape
+# as snort_fast_alert's) -- same gap, same fix: deliberately NOT added to
+# _TIMESTAMP_FORMATS (fabricating a year would misrepresent the real
+# date), so it falls through to the existing, pre-established
+# `timestamp_fallback` path (ingestion time + "Inferred timestamp" tag).
+LOG_FORMATS.extend([
+    ("snort_alert_full_header", re.compile(
+        r"^\[\*\*\]\s+"
+        r"\[(?P<gid>\d+):(?P<sid>\d+):(?P<rev>\d+)\]\s+"
+        r"(?P<message>.+?)\s+"
+        r"\[\*\*\]\s*$")),
+])
+
+# Added 2026-08-26 (US-61, opened after Gal asked "Please add US to add
+# support in hdfs.log parsing," then confirmed still open when he later
+# asked "does hdfs.log was fixed already" -- answer at that point was no,
+# this fix was blocked on a real sample of his actual HDFS.log, per this
+# story's notes doc). Gal then pasted two large, real excerpts of actual
+# HDFS.log lines (not a screenshot, not a guess) -- first one labeled
+# afterward as "hdfs example", second one arriving separately with more
+# message-shape variety. Both samples are the standard LogHub/loghub
+# public HDFS_v1 dataset shape: Apache Hadoop HDFS DataNode/NameNode
+# (FSNamesystem) log output with block-replication activity.
+#
+# Real lines (verbatim, across both pasted samples):
+#   081109 203518 143 INFO dfs.DataNode$DataXceiver: Receiving block blk_-1608999687919862906 src: /10.250.19.102:54106 dest: /10.250.19.102:50010
+#   081109 203518 35 INFO dfs.FSNamesystem: BLOCK* NameSystem.allocateBlock: /mnt/hadoop/mapred/system/job_200811092030_0001/job.jar. blk_-1608999687919862906
+#   081109 203519 143 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_-1608999687919862906 terminating
+#   081111 082109 26 INFO dfs.FSNamesystem: BLOCK* NameSystem.addStoredBlock: blockMap updated: 10.250.10.6:50010 is added to blk_-1608999687919862906 size 91178
+#   081111 082109 24259 INFO dfs.DataNode$DataTransfer: 10.250.10.6:50010:Transmitted block blk_-1608999687919862906 to /10.250.10.6:50010
+#
+# Shape: "<YYMMDD> <HHMMSS> <PID> <LEVEL> <component>: <message>" --
+#   - timestamp has NO separators in either half (6-digit date, 6-digit
+#     time, single space between): "081109 203518" = 2008-11-09 20:35:18.
+#     No existing _TIMESTAMP_FORMATS entry covers this exact
+#     no-separator-within-each-half shape (spark_log4j_slash_timestamp's
+#     "%y/%m/%d %H:%M:%S" is the closest existing 2-digit-year format, but
+#     it needs slashes/colons) -- a new "%y%m%d %H%M%S" entry was added
+#     to normalizer.py's _TIMESTAMP_FORMATS. Same 2-digit-year century-
+#     pivot behavior already relied on for spark_log4j_slash_timestamp
+#     applies here (Python's strptime %y: 00-68 -> 2000-2068), which
+#     correctly resolves "08" -> 2008 for this dataset.
+#   - `pid` is a bare digit token of varying length (143, 35, 26, 24259
+#     all seen for real) -- likely an internal thread/task number rather
+#     than a real OS PID, but captured under that name for consistency
+#     with openstack_nova_service_log's own `pid` group. Not wired to a
+#     display field yet, same as that format's `pid`/`source_file`.
+#   - `logger` is a single whitespace-free token ending in a literal
+#     colon, e.g. "dfs.DataNode$DataXceiver", "dfs.FSNamesystem",
+#     "dfs.DataNode$PacketResponder", "dfs.DataNode$DataTransfer",
+#     "dfs.DataNode" -- the "$" is a literal character inside a Java
+#     inner-class name here, not a regex metacharacter; `\S+` treats it
+#     as an ordinary character so no escaping is needed.
+#   - `level`: only "INFO" was directly observed across both real
+#     samples -- no WARN/ERROR/FATAL/DEBUG line seen yet. Same call as
+#     openstack_nova_service_log above: the full standard Hadoop/log4j
+#     severity vocabulary (INFO/WARN/WARNING/ERROR/FATAL/DEBUG) is
+#     accepted anyway, since (a) it's the literal, documented vocabulary
+#     this exact log family's own log4j configuration can emit -- not a
+#     free-text guess -- and (b) `_SEVERITY_ALIASES` in normalizer.py
+#     already correctly maps every one of those tokens, so accepting them
+#     costs nothing and avoids a second story/fix the day Gal's HDFS.log
+#     happens to contain its first WARN or ERROR line.
+#   - `message` uses `\s*` (not `\s+`) before it, matching the
+#     openstack_nova_service_log precedent's reasoning -- no empty-message
+#     line has been observed in either real sample, but this format's
+#     component-only lines are structurally close enough to that format's
+#     traceback-continuation edge case that the more permissive separator
+#     costs nothing and avoids the same class of whole-line mismatch if
+#     one ever turns up.
+#
+# Verified against both real pasted samples (first sample: block-receive/
+# allocate/packet-responder lines; second sample: additional
+# received/served/transfer/replicate-ask message shapes) -- 100% matched,
+# all INFO. Deliberately NOT verified against a complete uploaded
+# HDFS.log file -- same disclosed caveat class as hpc_cluster_numbered_event
+# above: built from representative real samples, not a full-file upload,
+# so re-test against the real file is worthwhile once Gal can upload one,
+# particularly if it contains a level other than INFO or a component name
+# not seen in either sample.
+LOG_FORMATS.extend([
+    ("hdfs_datanode_namenode_log", re.compile(
+        # timestamp+pid made optional-as-a-unit 2026-08-31 (US-69
+        # follow-up): Gal asked to "support severity in HDFS
+        # datanode_mesos files" and pasted one real line --
+        #   INFO org.apache.hadoop.hdfs.server.datanode.fsdataset.impl.
+        #   FsDatasetAsyncDiskService: Scheduling blk_1074178951_438127
+        #   file /opt/hdfs/data/.../blk_1074178951 for deletion
+        # -- a genuine HDFS DataNode logger/message (fsdataset block-
+        # deletion scheduling), but with NO leading "YYMMDD HHMMSS PID"
+        # prefix at all (very likely stripped -- or never attached -- by
+        # however this Mesos-orchestrated deployment captures container
+        # stdout, unlike the plain YARN/on-host deployment US-61's
+        # original two samples came from). Verified against the real
+        # code before changing it: this line previously fell all the way
+        # through to "unrecognized"/UNKNOWN (confirmed by actually
+        # running it through ingest_file()), exactly matching Gal's
+        # report. Rather than add a whole second near-duplicate format,
+        # the timestamp+pid prefix is now wrapped as one optional group
+        # (both present or both absent, never just one) -- every
+        # existing YARN/on-host line (with the prefix) still matches
+        # identically to before, and this Mesos-style line (without it)
+        # now matches too. Severity still comes purely from the real
+        # `level` token via the generic _SEVERITY_ALIASES table (no
+        # format-specific severity code exists for this format, by
+        # design -- see this format's own original comment above) --
+        # this Mesos sample gets INFO automatically, no new code needed
+        # there. `timestamp`/`pid` are None when the prefix is absent,
+        # which normalizer.py already handles safely (falls through to
+        # the existing timestamp_fallback mechanism, same as any other
+        # no-timestamp format).
+        #
+        # 2026-08-31, later the same day: Gal then pasted two much
+        # larger real excerpts ("HDFS V2 sample" / "another sample from
+        # the same log file") using a THIRD, different timestamp shape
+        # ("YYYY-MM-DD HH:MM:SS,mmm", no PID) on the same underlying
+        # DataNode/logger family -- see the separate
+        # "hdfs_v2_log4j_style_no_thread" format below for that one.
+        # It was deliberately NOT folded into this regex as a further
+        # optional-timestamp alternative: doing so would have this
+        # pattern collide with (i.e. steal matches from) the earlier,
+        # more specific skybox_timestamp_msg-family catch-alls a few
+        # hundred lines up (confirmed directly -- adding that
+        # alternative here never even got exercised for a real file,
+        # since skybox_timestamp_msg's own generic "TIMESTAMP message"
+        # shape already claims every one of those lines first, being
+        # earlier in this list). Same reasoning `spark_log4j_slash_
+        # timestamp_format`'s own comment already gives for why IT is a
+        # separate format from log4j_style_level_bracket_thread rather
+        # than an optional-thread-bracket addition to that one: keeping
+        # each timestamp shape its own pattern, placed early enough in
+        # this list to get first crack ahead of the generic catch-alls,
+        # is the established, lower-risk way to add a shape here.
+        #
+        # Honest disclosure: based on exactly ONE real pasted line --
+        # same "representative sample, not a full file" caveat this
+        # format's original comment already carries, and same as this
+        # project's other single-line-evidence deliveries (e.g.
+        # hpc_cluster_numbered_event). Worth re-checking against a real
+        # HDFS datanode_mesos file if Gal can share one, especially for
+        # a level other than INFO or a logger name shape not seen here.
+        r"^(?:(?P<timestamp>\d{6} \d{6})\s+(?P<pid>\d+)\s+)?"
+        r"(?P<level>INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+"
+        r"(?P<logger>\S+):\s*(?P<message>.*)$")),
+])
+
+# US-63 (2026-08-27): Zeek/Bro dns.log/http.log/files.log/notice.log/
+# weird.log support -- the exact follow-up US-27's own writeup (see
+# zeek_modbus_data_row above) predicted: "conn.log, dns.log, http.log,
+# notice.log, etc. -- using the same header framework with different
+# columns; those are out of scope here and would need their own future
+# US if/when Gal has real samples of them." Found this time not from a
+# direct format request but while sourcing real US-60 (Hadoop) evidence:
+# Gal pointed at a device folder expecting Hadoop files
+# (C:\Users\galwo\OneDrive\Documents\Log_examples) which turned out to
+# hold 2,000+ real Zeek capture bundles instead (likely a malware-
+# sandbox dataset -- one real bundle's notice.log shows a genuine
+# TeamCymruMalwareHashRegistry::Match hit). Gal: "yes please open USs."
+#
+# Real evidence: one full real bundle's dns.log/http.log/files.log/
+# notice.log/weird.log read directly via the device bridge (not
+# guessed from filenames) -- every file is standard Zeek TSV output,
+# self-describing via #fields/#types header comments (already handled
+# by zeek_modbus_meta_line above -- that pattern only checks the
+# directive keyword, not the #path value, so it already matches every
+# Zeek log type's header/footer lines with no changes needed here).
+# Each new pattern below requires the EXACT real tab-count from that
+# bundle's #fields line, hand-verified against the real data row(s) --
+# same "exact field count, anchored to end-of-line" discipline as
+# zeek_modbus_data_row/zeek_conn_data_row above, which is what makes
+# these safe to add side by side: a conn.log row (20 fields) can never
+# satisfy a dns.log pattern (23 fields) or vice versa.
+LOG_FORMATS.extend([
+    # dns.log -- 23 tab-separated fields. Real line:
+    #   1338422967.018647	C05DzHkyLOXv22Cgl	192.168.88.10	1029	4.2.2.3	53	udp	52623	myfecm.com	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	188.121.46.128	3572.000000	F
+    # orig_p/resp_p kept as \d+ (a DNS query always rides a real
+    # connection with real ports, same as conn.log/modbus.log).
+    ("zeek_dns_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<proto>[^\t]+)\t(?P<trans_id>[^\t]+)\t"
+        r"(?P<query>[^\t]+)\t(?P<qclass>[^\t]+)\t(?P<qclass_name>[^\t]+)\t(?P<qtype>[^\t]+)\t"
+        r"(?P<qtype_name>[^\t]+)\t(?P<rcode>[^\t]+)\t(?P<rcode_name>[^\t]+)\t(?P<AA>[^\t]+)\t"
+        r"(?P<TC>[^\t]+)\t(?P<RD>[^\t]+)\t(?P<RA>[^\t]+)\t(?P<Z>[^\t]+)\t(?P<answers>[^\t]+)\t"
+        r"(?P<TTLs>[^\t]+)\t(?P<rejected>[^\t]+)$")),
+
+    # http.log -- 27 tab-separated fields. Real line:
+    #   1338422967.177343	CrQHma1CbrFKWHqpdd	192.168.88.10	1030	188.121.46.128	80	1	GET	myfecm.com	/	-	Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)	0	4910	200	OK	-	-	-	(empty)	-	-	-	-	-	FmrItE3tE6uWAdmZV	text/html
+    # `user_agent` legitimately contains spaces/parens/semicolons (real
+    # data above) -- fine, `[^\t]+` only excludes the real tab
+    # delimiter, never a space.
+    #
+    # US-74 follow-up (2026-09-02): `status_code` was `\d+`-only until
+    # now, per Gal's real, complete http1.log (uploaded after the
+    # original US-74 investigation couldn't reproduce his exact UNKNOWN
+    # rows from two OTHER real samples that happened to have no unset
+    # status codes at all). This file's 60 real data rows are ALL still
+    # exactly 27 tab-separated fields (grep-verified: `awk -F'\t' '{print
+    # NF}'` -> 27 for every row) -- but row 68 has a real, legitimate
+    # Zeek "unset field" marker (`-`) for `status_code` itself:
+    #   1338520833.776728	CYg8Lw3lMDCRlKVToc	192.168.81.10	1052	200.90.144.24	80	1	GET	mijijub.ru	/newm001.exe	-	-	0	0	-	-	-	-	-	(empty)	-	-	-	-	-	-	-
+    # (a GET that never got any HTTP response at all -- Zeek has no
+    # status code to record, so it uses its own documented "unset"
+    # marker, exactly the same `-` convention already handled elsewhere
+    # in this format, e.g. `referrer`/`filename`/`username`). Requiring
+    # `\d+` meant this ONE field failing to match failed the ENTIRE
+    # line's `$`-anchored match -- not just an UNKNOWN severity, but the
+    # whole row falling through to `format="unrecognized"` and rendering
+    # as a raw, un-reconstructed tab-separated string in Log Explorer
+    # (exactly Gal's screenshot: a message column showing raw epoch/uid/
+    # IP/number fields instead of a readable "GET host/uri -> ..."
+    # sentence). Widened to `\d+|-` so a real unset status code is
+    # recognized as this format like every other real value, instead of
+    # silently rejecting the whole row over one field. Severity handling
+    # for this specific value is a separate, disclosed design decision --
+    # see normalizer.py's own status_code comment.
+    ("zeek_http_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<trans_depth>[^\t]+)\t(?P<method>[^\t]+)\t"
+        r"(?P<host>[^\t]+)\t(?P<uri>[^\t]+)\t(?P<referrer>[^\t]+)\t(?P<user_agent>[^\t]+)\t"
+        r"(?P<request_body_len>[^\t]+)\t(?P<response_body_len>[^\t]+)\t(?P<status_code>\d+|-)\t"
+        r"(?P<status_msg>[^\t]+)\t(?P<info_code>[^\t]+)\t(?P<info_msg>[^\t]+)\t(?P<filename>[^\t]+)\t"
+        r"(?P<tags>[^\t]+)\t(?P<username>[^\t]+)\t(?P<password>[^\t]+)\t(?P<proxied>[^\t]+)\t"
+        r"(?P<orig_fuids>[^\t]+)\t(?P<orig_mime_types>[^\t]+)\t(?P<resp_fuids>[^\t]+)\t"
+        r"(?P<resp_mime_types>[^\t]+)$")),
+
+    # files.log -- 23 tab-separated fields, no orig_p/resp_p (this is a
+    # file-extraction record, not a per-connection one). Real line:
+    #   1338422967.355200	FmrItE3tE6uWAdmZV	188.121.46.128	192.168.88.10	CrQHma1CbrFKWHqpdd	HTTP	0	SHA1,MD5	text/html	-	0.000026	-	F	4910	-	0	0	F	-	884191fbc72240fed11860b7d617824e	faa7c496d19abe7fdb0e46deeac899353a6d29f8	-	-
+    ("zeek_files_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<fuid>[^\t]+)\t(?P<tx_hosts>[^\t]+)\t"
+        r"(?P<rx_hosts>[^\t]+)\t(?P<conn_uids>[^\t]+)\t(?P<source>[^\t]+)\t(?P<depth>[^\t]+)\t"
+        r"(?P<analyzers>[^\t]+)\t(?P<mime_type>[^\t]+)\t(?P<filename>[^\t]+)\t(?P<duration>[^\t]+)\t"
+        r"(?P<local_orig>[^\t]+)\t(?P<is_orig>[^\t]+)\t(?P<seen_bytes>[^\t]+)\t(?P<total_bytes>[^\t]+)\t"
+        r"(?P<missing_bytes>[^\t]+)\t(?P<overflow_bytes>[^\t]+)\t(?P<timedout>[^\t]+)\t"
+        r"(?P<parent_fuid>[^\t]+)\t(?P<md5>[^\t]+)\t(?P<sha1>[^\t]+)\t(?P<sha256>[^\t]+)\t"
+        r"(?P<extracted>[^\t]+)$")),
+
+    # notice.log -- 26 tab-separated fields. Real line:
+    #   1338423006.549918	C2cBNO2DuqzRxvfac6	192.168.88.10	1068	195.210.47.109	80	FEdFLYNt00bHPa9sb	application/x-dosexec	http://navozmi.ipq.co/f/1100.exe?ts=405b7ca&affid=5630	tcp	TeamCymruMalwareHashRegistry::Match	Malware Hash Registry Detection rate: 33%  Last seen: 2012-06-01 16:00:56	https://www.virustotal.com/en/search/?query=85bc2cc86e7c49ef4b35dbc7e118715cb82cde2f	192.168.88.10	195.210.47.109	80	-	bro	Notice::ACTION_LOG	3600.000000	F	-	-	-	-	-
+    # orig_p/resp_p kept as `[^\t]+` (not `\d+`) -- unlike conn/dns/http,
+    # Zeek notices can be host-level rather than connection-scoped, so a
+    # real "-" here is plausible even though not directly evidenced yet
+    # (same defensive-not-yet-evidenced posture as zeek_weird_data_row
+    # below, where a real "-" for these exact fields IS evidenced).
+    ("zeek_notice_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>[^\t]+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>[^\t]+)\t(?P<fuid>[^\t]+)\t(?P<file_mime_type>[^\t]+)\t"
+        r"(?P<file_desc>[^\t]+)\t(?P<proto>[^\t]+)\t(?P<note>[^\t]+)\t(?P<msg>[^\t]+)\t(?P<sub>[^\t]+)\t"
+        r"(?P<src>[^\t]+)\t(?P<dst>[^\t]+)\t(?P<p>[^\t]+)\t(?P<n>[^\t]+)\t(?P<peer_descr>[^\t]+)\t"
+        r"(?P<actions>[^\t]+)\t(?P<suppress_for>[^\t]+)\t(?P<dropped>[^\t]+)\t"
+        r"(?P<country_code>[^\t]+)\t(?P<region>[^\t]+)\t(?P<city>[^\t]+)\t(?P<latitude>[^\t]+)\t"
+        r"(?P<longitude>[^\t]+)$")),
+
+    # weird.log -- 10 tab-separated fields. Real lines (the first shows a
+    # protocol-level weird with NO associated connection at all -- every
+    # field from uid through resp_p is a real "-", not a gap in this
+    # pattern):
+    #   1338422969.278841	-	-	-	-	-	unknown_protocol_2	-	F	bro
+    #   1338422999.902100	CIurJU2LW3Zb0eriM6	192.168.88.10	1047	66.85.130.234	53	DNS_Conn_count_too_large	-	F	bro
+    # uid/orig_h/orig_p/resp_h/resp_p all kept as `[^\t]+` (not `\d+` for
+    # the port fields) specifically because that real "-" case is
+    # directly evidenced above, unlike every other Zeek format in this
+    # file where ports are always real numbers.
+    #
+    # `notice` (US-68, 2026-08-30) is deliberately anchored to `[TF]`
+    # rather than the looser `[^\t]+` every other field here uses --
+    # found via a real collision, not guessed: dhcp.log (added below,
+    # same US) also has exactly 10 real tab-separated fields, so a fully
+    # generic 10-field pattern would non-deterministically match either
+    # format depending on LOG_FORMATS list order. Zeek's own `bool` type
+    # (this field's real `#types` entry) is always the literal single
+    # character `T` or `F` -- dhcp.log's own 9th field (`lease_time`) is
+    # a float like `4.294967e+09`, which can never satisfy `[TF]` --
+    # so this one anchor safely disambiguates both directions at once
+    # (see zeek_dhcp_data_row's own `mac` anchor below for the other
+    # half of the same fix).
+    ("zeek_weird_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>[^\t]+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>[^\t]+)\t(?P<name>[^\t]+)\t(?P<addl>[^\t]+)\t"
+        r"(?P<notice>[TF])\t(?P<peer>[^\t]+)$")),
+])
+
+# US-68 (2026-08-30): three more real Zeek/Bro log types found while
+# checking whether the US-63/US-27 Zeek work generalizes. Per Gal:
+# "Please open another US to check the parsing of several logs format
+# all severities are parsed as unknown, need to check if we can parse
+# them more precisely" -- alongside a Log Explorer screenshot (v4.9.101)
+# showing UNKNOWN-severity, visibly-garbled rows from weird.log/
+# packet_filter.log/notice.log, then a real, complete small Zeek/Bro
+# capture bundle (conn.log/dhcp.log/dns.log/dns.log.gz/files.log/
+# http.log/loaded_scripts.log/packet_filter.log/ssl.log/weird.log) as
+# "example for logs that parsed as unknown."
+#
+# Running that real bundle through the actual `ingest_file()` pipeline
+# BEFORE this fix (not guessed) found three distinct things, not one:
+#
+# 1. dhcp.log's real data rows were a genuine, real BUG, not just an
+#    unsupported format: dhcp.log has exactly 10 real tab-separated
+#    fields, the same count as weird.log, and neither pattern anchored
+#    anything beyond generic `[^\t]+` groups -- so dhcp.log's 2 real
+#    rows were silently mis-matching `zeek_weird_data_row` (US-63),
+#    misreading dhcp's own `lease_time`/`trans_id` fields as weird.log's
+#    `notice`/`peer` fields and producing a wrong, fabricated severity.
+#    Fixed at the root by anchoring both formats' one truly-distinct
+#    field (weird.log's `notice` bool above; dhcp.log's `mac` field
+#    below) so they can never both match the same real line.
+# 2. packet_filter.log (5 fields) and ssl.log (19 fields) are genuinely
+#    new, previously-unsupported Zeek log types -- exactly the two of
+#    the four US-63 explicitly deferred ("app_stats.log,
+#    loaded_scripts.log, packet_filter.log, and dhcp.log ... worth a
+#    separate scoping pass") that this real bundle actually contains
+#    real data for. Added as their own named formats below, same
+#    "exact field count, anchored to end-of-line" discipline as every
+#    other Zeek format in this file.
+# 3. NOT a parsing bug at all, but the real, dominant source of the
+#    screenshot's visible clutter: `zeek_modbus_meta_line` (US-27)
+#    already correctly matches every Zeek log type's own 9 `#`-prefixed
+#    header/footer lines (it checks only the directive keyword, not the
+#    `#path` value) -- but those 9 lines-per-file were never tagged as
+#    severity-less structural metadata, so they show up as 9 real
+#    UNKNOWN-severity rows for every single Zeek source, regardless of
+#    format support. This is exactly what the screenshot's rows 7-9/
+#    12-13/20-23 actually are (e.g. the real `#fields`/`#types` lines'
+#    own tab-separated VALUES, correctly captured and shown verbatim as
+#    Message) -- not garbled data, just structural noise with nowhere
+#    to hide. Fixed in normalizer.py by tagging these `no_native_severity`,
+#    the exact same declutter mechanism US-48 already built for
+#    Mac.log's syslog export -- still fully visible via the Tag filter,
+#    just no longer cluttering the default "unknown" view for every
+#    Zeek source.
+#
+# `loaded_scripts.log` (the 4th US-63-deferred format) was NOT added
+# here -- confirmed from the real uploaded file that it has no
+# per-line timestamp or severity concept at all (`#fields name` /
+# `#types string` -- just a list of loaded script file paths, one
+# Zeek startup dump, not an event log) -- same "not actually a log"
+# reasoning as US-25's `abnormal_label.txt`/`anomaly_labels.txt`
+# reference-file precedent, not a format gap to fix.
+LOG_FORMATS.extend([
+    # dhcp.log -- 10 tab-separated fields. Real lines:
+    #   1328740458.622614	C8cJvbNHFBg3SEIcl	192.168.106.10	68	192.168.106.1	67	00:20:18:eb:ca:6a	192.168.106.10	4.294967e+09	1213906196
+    #   1328740461.302807	C8cJvbNHFBg3SEIcl	192.168.106.10	68	192.168.106.1	67	00:20:18:eb:ca:6a	192.168.106.10	4.294967e+09	1979372197
+    # `mac` anchored to a real MAC-address shape (or the real Zeek
+    # unset marker `-`) -- see zeek_weird_data_row's own comment above
+    # for the collision this resolves. `assigned_ip` deliberately kept
+    # as `[^\t]+` (not a strict IP-address anchor) since Zeek can
+    # legitimately log a real `-` here too (lease request without a
+    # grant), not yet evidenced but not worth over-anchoring against.
+    ("zeek_dhcp_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t"
+        r"(?P<mac>([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|-)\t(?P<assigned_ip>[^\t]+)\t"
+        r"(?P<lease_time>[^\t]+)\t(?P<trans_id>[^\t]+)$")),
+
+    # packet_filter.log -- 5 tab-separated fields. Real line:
+    #   1396537988.197159	bro	ip or not ip	T	T
+    # `init`/`success` anchored to `[TF]` (Zeek's real `bool` type,
+    # same reasoning as zeek_weird_data_row's `notice` field above) --
+    # both are directly evidenced as `T` in this real sample.
+    ("zeek_packet_filter_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<node>[^\t]+)\t(?P<filter>[^\t]+)\t"
+        r"(?P<init>[TF])\t(?P<success>[TF])$")),
+
+    # ssl.log -- 19 tab-separated fields. Real lines:
+    #   1328740484.827867	CfWjIr2GXsTKDs5DZe	192.168.106.10	1047	64.20.38.90	443	-	-	-	-	-	-	-	-	close_notify	-	-	-	-
+    #   1328740484.827867	CfWjIr2GXsTKDs5DZe	192.168.106.10	1047	64.20.38.90	443	-	-	-	-	-	-	-	-	unknown-59807	-	-	-	-
+    # `not_valid_before`/`not_valid_after` are Zeek `time` fields (a raw
+    # epoch, same as `ts`) when a real certificate is present -- kept as
+    # `[^\t]+` since both real sample lines show the real Zeek unset
+    # marker `-` for these (no certificate exchanged in either real
+    # session captured here).
+    ("zeek_ssl_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<version>[^\t]+)\t(?P<cipher>[^\t]+)\t"
+        r"(?P<server_name>[^\t]+)\t(?P<session_id>[^\t]+)\t(?P<subject>[^\t]+)\t"
+        r"(?P<issuer_subject>[^\t]+)\t(?P<not_valid_before>[^\t]+)\t(?P<not_valid_after>[^\t]+)\t"
+        r"(?P<last_alert>[^\t]+)\t(?P<client_subject>[^\t]+)\t(?P<client_issuer_subject>[^\t]+)\t"
+        r"(?P<cert_hash>[^\t]+)\t(?P<validation_status>[^\t]+)$")),
+])
+#   - Timestamp: same Unix-epoch-with-fraction shape as
+#     zeek_conn_data_row/zeek_modbus_data_row (e.g. "1338422967.018647")
+#     -- already covered by normalizer.py's existing float-epoch
+#     fallback, no changes needed there for parsing.
+#   - Message: none of these five formats have a free-text message field
+#     usable as-is (notice.log's own `msg` field comes closest -- see
+#     normalizer.py, which uses it directly rather than reconstructing
+#     from scratch) -- normalizer.py builds a clean, readable message
+#     from the real captured fields for each, same "no free-text
+#     message field" situation as zeek_conn_data_row/
+#     zeek_modbus_data_row above.
+#   - Severity: none of these formats have a `level` group (Zeek has no
+#     severity concept). Each uses its own real, mechanically-
+#     extractable field instead -- see normalizer.py's format-scoped
+#     fallbacks for dns.log's `rcode_name`, http.log's `status_code`
+#     (same 5xx/4xx/else bucket as web_access_log_ncsa), files.log's
+#     `timedout`/`missing_bytes`/`overflow_bytes`, notice.log's
+#     `actions`, and weird.log's `notice` boolean.
+#   - Honestly disclosed: only one real data row was directly observed
+#     for dns.log/http.log/files.log/notice.log (rcode_name=NOERROR,
+#     status_code=200, timedout=F, actions=Notice::ACTION_LOG) and two
+#     for weird.log (notice=F both times) -- the rest of each severity
+#     mapping below is Zeek's own long-documented field semantics, not
+#     yet independently evidenced in Gal's real data, same "real,
+#     documented, not-yet-evidenced" precedent as zeek_conn_data_row's
+#     RSTR/SHR branches and fortinet_kv_log's EMERGENCY alias.
+
+# US-67 (2026-08-30): Apache HTTP Server's own error_log format, per Gal:
+# "please add US to add support in apache logs parsing of severities" --
+# uploaded alongside a Log Explorer screenshot showing severity UNKNOWN
+# rows sourced from `Apache.log`, and the real, complete file itself
+# (Apache.log, 56,481 lines -- the public LogHub Apache dataset, a real
+# Apache/2.0.49 (Fedora) error_log capture).
+#
+# Real evidence: this is NOT the same thing `web_access_log_ncsa`
+# (US-33) already supports -- that format covers Apache's ACCESS log
+# (one line per HTTP request, NCSA Common/Combined shape). This is
+# Apache's separate ERROR log, an entirely different envelope:
+#   [Thu Jun 09 06:07:04 2005] [notice] LDAP: Built with OpenLDAP LDAP SDK
+#   [Thu Jun 09 06:07:05 2005] [error] env.createBean2(): Factory error creating channel.jni:jni ( channel.jni, jni)
+#   [Mon Feb 27 05:41:01 2006] [error] [client 212.34.140.103] File does not exist: /var/www/html/blog
+# `[client <ip>]` is present on request-triggered errors, absent on
+# server-lifecycle ones (LDAP/mod_jk/worker startup notices) -- both
+# real shapes are in the uploaded file, so it's captured as optional.
+#
+# Worth noting for anyone reading this file top-to-bottom: a
+# `parse_apache_error_log()`/`APACHE_ERROR_RE` pair already exists
+# further down (this file's "Apache error_log" section, near
+# `parse_apache_access_log`/`APACHE_ACCESS_RE`) -- but neither was ever
+# wired into `LOG_FORMATS`/`_match_format()`, so the real ingestion
+# pipeline never actually used them. That's very likely *why* this gap
+# went unnoticed until now: the parsing logic looked like it already
+# existed. Left both of those standalone functions untouched (same
+# "don't touch what isn't being fixed" discipline this codebase already
+# follows for its other never-wired-in utility functions -- `parse_json`,
+# `scan_directory`, `classify_file_domain`, etc.) -- this new
+# `LOG_FORMATS` entry is what actually makes Apache error_log lines
+# parse correctly; the dead functions are cosmetically similar but
+# functionally irrelevant.
+#
+# Severity: the real `level` token (error/warn/notice, all three
+# directly evidenced -- 38,081 / 168 / 13,755 real lines respectively)
+# already maps correctly through the *existing*, generic
+# `_SEVERITY_ALIASES` table with zero new code needed -- NOTICE -> INFO,
+# WARN -> WARN, ERROR -> ERROR. Apache's fuller documented level
+# vocabulary (debug/info/crit/alert/emerg, controllable per-module via
+# `LogLevel`) also already maps correctly through that same table
+# (DEBUG/INFO already present; CRIT/ALERT/EMERG all alias to FATAL) --
+# a real, documented Apache value, not yet evidenced in this one real
+# file, same "documented but not-yet-evidenced" precedent as this
+# codebase's Cisco severity-digit and FortiOS "emergency" handling.
+#
+# Timestamp: `Thu Jun 09 06:07:04 2005` needed one new
+# `_TIMESTAMP_FORMATS` entry in normalizer.py (`"%a %b %d %H:%M:%S %Y"`)
+# -- close to, but distinct from, the existing `unix_date_message` shape
+# (which requires an extra timezone-name token between the time and the
+# year that Apache's own error_log timestamp never carries).
+#
+# Message: `[client <ip>]`, when present, is folded back into the
+# displayed message in normalizer.py (see the `apache_error_log`
+# format-scoped block in `normalize()`) rather than silently dropped --
+# same "don't lose real captured information from the visible message"
+# precedent as `snort_fast_alert`'s endpoint-splitting fix.
+#
+# Verified against the complete real uploaded file: 52,004 of 56,481
+# real non-blank lines (92.1%) match this one pattern. The remaining
+# 7.9% (4,478 lines) are a real, disclosed, deliberately NOT-force-
+# matched gap, same "don't guess" precedent as `web_access_log_ncsa`'s
+# "-" 408 edge case and `squid_native_access_log`'s 2 corrupted lines:
+# bare standalone lines reading literally `script not found or unable
+# to stat` with NO bracket/timestamp/level prefix at all -- genuine
+# truncation/corruption already present in this real capture (confirmed
+# directly: every one of these bare lines sits among otherwise
+# well-formed `[error] [client ...] script not found or unable to stat:
+# <path>` lines elsewhere in the same file, so the fuller, well-formed
+# version of this exact message IS supported -- these specific
+# occurrences are just missing their own prefix in the source data).
+# These lines still safely become their own standalone `unrecognized`
+# record each (nothing crashes, nothing is dropped), left honestly
+# UNKNOWN rather than force-matched.
+LOG_FORMATS.extend([
+    ("apache_error_log", re.compile(
+        r"^\[(?P<timestamp>\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\]\s+"
+        r"\[(?P<level>[^\]]+)\](?:\s+\[client\s+(?P<client>[^\]]+)\])?\s+(?P<message>.*)$")),
+])
+
+# hdfs_block_anomaly_label -- US-69 follow-up (2026-08-31). Gal reported
+# `anomaly_label.csv`/`Event_occurrence_matrix.csv` showing UNKNOWN/N/A
+# severity (investigated first, confirmed NOT a bug -- see
+# `claude/backlog-user-stories-v1.md`'s 2026-08-31 entry: both are
+# non-log reference files from the public HDFS_v1 dataset, correctly
+# tagged `reference_file` by US-25's existing mechanism), then asked
+# directly: "we need to find a way to add severity value thats isn't
+# unknown or n/a." Per Gal's explicit choice (derive it from the file's
+# own real data, not a manual override), re-examined `anomaly_label.csv`
+# with fresh eyes: its real content is a genuine 2-column enum, not free
+# text -- `BlockId,Label`, where `Label` is one of exactly two real,
+# closed values. Confirmed against the COMPLETE real uploaded file
+# (575,062 data lines): every single line matches
+# `^blk_-?\d+,(Normal|Anomaly)$` (0 malformed lines), only "Normal" and
+# "Anomaly" ever appear in the Label column -- a real, mechanically-
+# extractable enum, same "safely inferable from the format alone"
+# reasoning as pfsense_filterlog's `action` field / pfsense_dhcpd's
+# message-type token / zeek_modbus_data_row's `exception` field, not a
+# violation of this project's "don't guess severity from free-text
+# content" convention.
+#
+# Severity, per Gal's explicit choice: "Anomaly" (a block LogHub's own
+# HDFS_v1 ground truth confirms had a genuine production issue) -> WARN;
+# "Normal" -> INFO. See normalizer.py's format-scoped fallback for the
+# mapping itself.
+#
+# No timestamp exists anywhere in this file (confirmed against the
+# complete real file, not just the header) -- same honest "don't
+# fabricate a date" reasoning already established for pfSense/Cisco IOS's
+# year-less BSD-syslog timestamps: falls through to normalizer.py's
+# existing "timestamp didn't parse -> use ingestion time" path, tagged
+# `timestamp_fallback`, rather than inventing one.
+#
+# This intentionally does NOT cover `Event_occurrence_matrix.csv` --
+# real evidence for its actual column shape hasn't been provided yet
+# (this codebase only knows its real row count/byte size from Gal's own
+# `logscan.log`, not its columns), so nothing is guessed here. It also
+# does NOT go through `csv_bundle_ingest.py` (US-38) -- that module's
+# bundle detector requires a `vendor`/`message`-shaped 2-column header,
+# and `BlockId,Label` doesn't match it, so this file was already falling
+# through to ordinary per-line ingestion before this fix, same as it
+# does now. Only the CSV header row (`BlockId,Label` itself, 1 line out
+# of 575,062) still doesn't match this pattern and remains its own
+# standalone `unrecognized` record -- harmless, and no longer enough on
+# its own to trigger the whole-file `reference_file` retag, since every
+# other line in the file now matches a real, named format.
+LOG_FORMATS.extend([
+    ("hdfs_block_anomaly_label", re.compile(
+        r"^(?P<block_id>blk_-?\d+),(?P<label>Normal|Anomaly)\s*$")),
+])
+
+# zeek_loaded_scripts_data_row -- 2026-08-31, per Gal: "Please add US to
+# add support in loaded_scripts.log files" -- Log Explorer screenshot
+# showing real loaded_scripts.log rows (script paths under
+# /usr/local/Cellar/bro/2.2/share/bro/...) all stuck at UNKNOWN severity.
+#
+# Real evidence: Gal's own real loaded_scripts.log (a real Bro 2.2
+# loaded_scripts capture, 259 total lines). This is a Zeek/Bro
+# self-describing TSV log, same header/footer framework as
+# modbus.log/conn.log/etc. (US-27/US-49/US-63/US-68) -- 8 real
+# "#"-prefixed meta lines already correctly match zeek_modbus_meta_line
+# regardless of the specific `#path` value (confirmed directly: `#path
+# loaded_scripts`, `#fields name`, `#types string` all match it exactly
+# like every other Zeek log type's header) -- header/footer were never
+# the gap. Confirmed against the COMPLETE real file (250 real data
+# rows, 0 exceptions):
+#   - every single data row ends in `.bro` (0 non-`.bro` lines)
+#   - every data row starts with either `/` directly, or 2/4/6/8/10
+#     literal leading space characters (confirmed via cat -A: real
+#     spaces, not tabs) then `/` -- Zeek's own indentation convention
+#     for showing this script's position in the `@load` dependency
+#     chain (e.g. a plugin `.bro` loaded by `__load__.bro` loaded by
+#     `init-bare.bro` sits 2 levels deep)
+#   - 0 tabs, 0 blank lines anywhere in the 250 data rows
+# Real sample rows (verbatim, from Gal's screenshot and the uploaded
+# file alike):
+#   /usr/local/Cellar/bro/2.2/share/bro/site/local.bro
+#   /usr/local/Cellar/bro/2.2/share/bro/base/init-default.bro
+#   /usr/local/Cellar/bro/2.2/share/bro/base/init-bare.bro
+#     /usr/local/Cellar/bro/2.2/share/bro/base/bif/plugins/Bro_ARP.events.bif.bro
+#
+# Root cause of the UNKNOWN-severity symptom: `loaded_scripts.log` has
+# only ONE real column (`#fields name`, `#types string`) -- a bare
+# indented file path, no tab-separated columns at all -- so none of the
+# existing tab-delimited Zeek data-row patterns (zeek_modbus_data_row/
+# zeek_conn_data_row/etc., all of which require literal `\t` characters)
+# could ever match it; every real data row was falling straight through
+# to format="unrecognized"/severity=UNKNOWN (confirmed directly against
+# the real pipeline before this fix).
+#
+# Scoped specifically to an (optionally indented) absolute path ending
+# in `.bro` -- not a bare "any indented line" catch-all -- so this can
+# never accidentally swallow an unrelated indented line in some other
+# log file. Only `.bro` is evidenced here (this is a real Bro 2.2
+# capture, predating the Bro->Zeek rename); newer Zeek versions'
+# `.zeek`-suffixed scripts are NOT covered -- same "don't guess past
+# what's evidenced" precedent as apache_error_log's not-yet-evidenced
+# debug/crit/alert/emerg levels -- flag to extend if/when Gal has a
+# real newer-Zeek sample.
+LOG_FORMATS.extend([
+    ("zeek_loaded_scripts_data_row", re.compile(
+        r"^(?P<indent> *)(?P<script_path>/\S+\.bro)\s*$")),
+])
+#   - Message: no free-text message field (just the one bare path
+#     column) -- same "no message field" situation as every other Zeek
+#     data-row format above -- normalizer.py builds a clean "Loaded
+#     script: <path>" message (optionally noting the real `@load` depth
+#     from the captured indentation) rather than showing the raw line
+#     with its literal leading spaces.
+#   - Severity: Zeek has no severity concept for this log type at all
+#     (no `level` group, and unlike zeek_modbus_data_row's `exception`
+#     field or hdfs_block_anomaly_label's `label` field, there is no
+#     other real field to derive one from either -- a script's mere
+#     presence in this file IS the entire signal, and it only ever
+#     means "successfully loaded"). Same "unconditionally, safely
+#     inferable from the format alone -- not itself an error condition"
+#     reasoning as yarn_system_time_sync_note's own unconditional INFO
+#     fallback in normalizer.py: every real row here becomes INFO,
+#     never derived from message content.
+
+# US-74 (2026-09-01), per Gal: "Please open new US to add support for
+# logs format parsing of severities of app_stats.log and http.log" --
+# a Log Explorer screenshot showing UNKNOWN/N-A/trace/error severity
+# rows all sourced from app_stats.log/http.log. http.log turned out to
+# already be fully supported (zeek_http_data_row, US-63) -- confirmed
+# against two independent real samples with real, varied status codes
+# (200/301/404/500/302), both matching exactly. app_stats.log had no
+# parser at all.
+#
+# Real evidence: Gal's own real app_stats.log/app_stats1.log (identical
+# content) -- a genuine Zeek/Bro 2.2 `misc/app-stats` script capture:
+#   #separator \x09
+#   #set_separator	,
+#   #empty_field	(empty)
+#   #unset_field	-
+#   #path	app_stats
+#   #open	2014-04-03-09-49-33
+#   #fields	ts	ts_delta	app	uniq_hosts	hits	bytes
+#   #types	time	interval	string	count	count	count
+#   1329589719.828719	900.000000	google	1	1	11330
+#   #close	2014-04-03-09-49-33
+# Standard Zeek header/footer -- already matched by the existing
+# generic `zeek_modbus_meta_line` pattern regardless of `#path` value,
+# same as every other Zeek log type here -- only the one real data row
+# needed a new pattern. Independently cross-confirmed via Gal's real
+# loaded_scripts.log from the same capture, which lists
+# `policy/misc/app-stats/main.bro` plus exactly six real plugin
+# scripts (facebook.bro/gmail.bro/google.bro/netflix.bro/pandora.bro/
+# youtube.bro) -- Zeek's own app-stats script only ever populates the
+# `app` column from a small closed set of per-service plugins exactly
+# like these, so the one real evidenced value ("google") is consistent
+# with, not a coincidence against, the rest of this real capture.
+LOG_FORMATS.extend([
+    ("zeek_app_stats_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<ts_delta>[\d.]+)\t(?P<app>[^\t]+)\t"
+        r"(?P<uniq_hosts>\d+)\t(?P<hits>\d+)\t(?P<bytes>\d+)$")),
+])
+#   - Message: no free-text message field -- same "no message field"
+#     situation as every other Zeek data-row format above.
+#   - Severity: no `level` group, and (same reasoning as
+#     zeek_dhcp_data_row/zeek_loaded_scripts_data_row) no success/
+#     failure field either -- this script only ever logs a completed,
+#     periodic traffic-volume tally once an interval has elapsed, never
+#     a "this failed" record -- always INFO, no WARN/ERROR branch.
+
+# US-75 (2026-09-01), per Gal: after the app_stats.log/http.log fix
+# above, uploaded two batches of real Zeek `.log.gz` files (smtp,
+# signatures, tunnel, ssl, ssh in the first; ssl, ssh, smtp,
+# signatures, ftp, dns in the second -- ssl and dns already supported,
+# US-68/US-63) with no accompanying text at first; asked directly
+# whether to open a separate US for the rest, and Gal confirmed twice:
+# "yes please open US for every format that we don't support yet."
+#
+# Real evidence: all five real files below were decompressed and read
+# in full. Unlike every other Zeek format in this file, NONE of these
+# five carry the usual `#separator`/`#fields`/`#types`/`#open`/`#close`
+# header-and-footer lines at all -- confirmed against each COMPLETE
+# real decompressed file, not just a sample: pure tab-separated data
+# rows from the first byte to the last (a real, disclosed difference
+# from Gal's other Zeek uploads, not a parsing gap -- these five happen
+# to come from a capture/export step that stripped the meta lines
+# before Gal received them). That means field NAMES can't be read from
+# a real `#fields` line the way every other Zeek format here was
+# confirmed -- each is instead matched by real, direct field COUNT
+# (verified via `awk -F'\t' '{print NF}' | sort -u` against the
+# complete real file, one single count each, 0 outliers) plus Zeek's
+# own long-documented, versioned column order for that log type
+# (2012-2014-era Bro, same generation as app_stats.log/loaded_scripts.log
+# above), cross-checked field-by-field against real values in Gal's
+# data (status/reply codes, IPs, protocol tokens) that only make sense
+# in that documented order -- not a blind guess.
+#
+#   - smtp.log -- 25 tab-separated fields, 194 real rows, 1 field count
+#     throughout. Real line:
+#       1331902024.070000	CtoBox4y93gvzs9sZb	192.168.202.79	44926	192.168.229.251	25	1	nmap.scanme.org	-	-	-	-	-	-	-	-	-	-	-	-	221 2.0.0 Exchange.hec.net Service closing transmission channel	192.168.229.251,192.168.202.79	-	(empty)	F
+#     Columns: ts, uid, id.orig_h, id.orig_p, id.resp_h, id.resp_p,
+#     trans_depth, helo, mailfrom, rcptto, date, from, to, reply_to,
+#     msg_id, in_reply_to, subject, x_originating_ip, first_received,
+#     second_received, last_reply, path, user_agent, fuids, tls --
+#     confirmed by field-by-field content match: field 21 is a real
+#     SMTP server reply line ("221 2.0.0 ..."), field 22 is the real
+#     comma-joined path IP list, field 24 is the real Zeek empty-SET
+#     marker "(empty)" (fuids, a set[string] -- distinct from the
+#     unset scalar marker "-" used everywhere else in this same row),
+#     field 25 is a real Zeek bool "F" (tls). trans_depth=1, helo, and
+#     the real 221/250/252/502/503 reply codes are directly evidenced
+#     across the 194 real rows; the rest of the column list is Zeek's
+#     own documented smtp.log schema for this era, not independently
+#     evidenced beyond that.
+#   - ssh.log -- 15 tab-separated fields, 7,143 real rows, 1 field
+#     count throughout. Real line:
+#       1331901011.840000	CTHcOo3BARDOPDjYue	192.168.202.68	53633	192.168.28.254	22	failure	INBOUND	SSH-2.0-OpenSSH_5.0	SSH-1.99-Cisco-1.25	-	-	-	-	-
+#     Columns: ts, uid, id.orig_h, id.orig_p, id.resp_h, id.resp_p,
+#     status, direction, client, server, remote_location.country_code,
+#     remote_location.region, remote_location.city,
+#     remote_location.latitude, remote_location.longitude -- this is
+#     the pre-2.3 Bro ssh.log shape (before `resp_size` existed), 5
+#     trailing GeoIP columns unpopulated (no GeoIP DB loaded, and every
+#     real address here is private 192.168.x.x anyway, consistent with
+#     an unresolvable lookup rather than a parsing gap). `status`
+#     ("failure"/"undetermined", both real, evidenced) and `direction`
+#     ("INBOUND", evidenced) are Zeek's own documented ssh.log enums.
+#   - tunnel.log -- 8 tab-separated fields, 280 real rows, 1 field
+#     count throughout. Real line:
+#       1331903907.840000	CAZ2pG3tEWcozhPPzi	192.168.202.110	60807	192.168.27.25	3544	Tunnel::TEREDO	Tunnel::DISCOVER
+#     Columns: ts, uid, id.orig_h, id.orig_p, id.resp_h, id.resp_p,
+#     tunnel_type, action -- Zeek's full, short, undisputed tunnel.log
+#     schema. `Tunnel::TEREDO` and `Tunnel::DISCOVER`/`Tunnel::CLOSE`
+#     (both real, evidenced, always paired by real `uid` across this
+#     real file) are Zeek's own documented enums.
+#   - signatures.log -- 11 tab-separated fields, 1 real row. Real line:
+#       1331903612.500000	192.168.28.100	1138	192.168.202.96	443	Signatures::Sensitive_Signature	windows_reverse_shell	192.168.28.100: ATTACK-RESPONSES Microsoft cmd.exe banner (reverse-shell originator)	Microsoft Windows XP [Version 5.1.2600]\x0d\x0a(C) Copyright 1985-2001 Microsoft Corp.\x0d\x0a\x0d\x0aC:\WINDOWS\system32>	-	-
+#     Columns: ts, src_addr, src_port, dst_addr, dst_port, note,
+#     sig_id, event_msg, sub_msg, sig_count, host_count -- Zeek's own
+#     documented signature-framework log schema; confirmed field-by-
+#     field: field 2/4 are real IPs (src_addr/dst_addr, not a `uid` --
+#     signatures.log has no `uid` column, unlike every connection-level
+#     Zeek log above), field 6 is the real
+#     `Signatures::Sensitive_Signature` enum, field 8 is a real,
+#     readable event description, field 9 a real sub-message with
+#     Zeek's own literal `\x0d\x0a`-escaped-byte convention (not actual
+#     embedded newlines -- confirmed this doesn't break row splitting:
+#     this is the one and only real row in the file). sig_count/
+#     host_count are the real Zeek "-" unset marker here (only
+#     populated for `Signatures::Count_Signature`-type threshold
+#     matches, not evidenced in this one real row).
+#   - ftp.log -- 19 tab-separated fields, 5,796 real rows, 1 field
+#     count throughout (including the rows whose real `arg` field
+#     contains raw non-ASCII bytes from an actual FTP bounce-scan PORT
+#     payload -- confirmed these don't shift the real per-row field
+#     count away from 19 anywhere in the complete file). Real line:
+#       1331905066.670000	CX2CaPOLTnneF2vB3	192.168.24.100	1053	192.168.202.92	21	ftp	password	RETR	ftp://192.168.202.92/./svchost.exe	application/x-dosexec	6656	226	Transfer complete.	-	-	-	-	FyhsRF3Pe3mNtgF8kh
+#     Columns: ts, uid, id.orig_h, id.orig_p, id.resp_h, id.resp_p,
+#     user, password, command, arg, mime_type, file_size, reply_code,
+#     reply_msg, data_channel.passive, data_channel.orig_h,
+#     data_channel.resp_h, data_channel.resp_p, fuid -- Zeek's own
+#     documented ftp.log schema; confirmed field-by-field: field 9 is a
+#     real FTP command token (RETR/PORT/PASV/DELE/STOR, all evidenced),
+#     field 13 a real 3-digit FTP reply code (200/226/227/230/530/550,
+#     all evidenced), field 14 the matching real human-readable reply
+#     text, field 15 a real Zeek bool (T/F, data_channel.passive).
+LOG_FORMATS.extend([
+    ("zeek_smtp_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<trans_depth>\d+)\t(?P<helo>[^\t]*)\t"
+        r"(?P<mailfrom>[^\t]*)\t(?P<rcptto>[^\t]*)\t(?P<date>[^\t]*)\t(?P<from_>[^\t]*)\t"
+        r"(?P<to>[^\t]*)\t(?P<reply_to>[^\t]*)\t(?P<msg_id>[^\t]*)\t(?P<in_reply_to>[^\t]*)\t"
+        r"(?P<subject>[^\t]*)\t(?P<x_originating_ip>[^\t]*)\t(?P<first_received>[^\t]*)\t"
+        r"(?P<second_received>[^\t]*)\t(?P<last_reply>[^\t]*)\t(?P<path>[^\t]*)\t"
+        r"(?P<user_agent>[^\t]*)\t(?P<fuids>[^\t]*)\t(?P<tls>[TF])$")),
+
+    ("zeek_ssh_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<status>[^\t]+)\t(?P<direction>[^\t]+)\t"
+        r"(?P<client>[^\t]*)\t(?P<server>[^\t]*)\t(?P<geo_country>[^\t]*)\t"
+        r"(?P<geo_region>[^\t]*)\t(?P<geo_city>[^\t]*)\t(?P<geo_lat>[^\t]*)\t"
+        r"(?P<geo_long>[^\t]*)$")),
+
+    ("zeek_tunnel_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<tunnel_type>Tunnel::[^\t]+)\t"
+        r"(?P<action>Tunnel::[^\t]+)$")),
+
+    ("zeek_signatures_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<src_addr>[^\t]+)\t(?P<src_port>\d+)\t"
+        r"(?P<dst_addr>[^\t]+)\t(?P<dst_port>\d+)\t(?P<note>[^\t]+)\t(?P<sig_id>[^\t]+)\t"
+        r"(?P<event_msg>[^\t]*)\t(?P<sub_msg>[^\t]*)\t(?P<sig_count>[^\t]*)\t"
+        r"(?P<host_count>[^\t]*)$")),
+
+    ("zeek_ftp_data_row", re.compile(
+        r"^(?P<timestamp>\d{9,10}\.\d+)\t(?P<uid>[^\t]+)\t(?P<orig_h>[^\t]+)\t(?P<orig_p>\d+)\t"
+        r"(?P<resp_h>[^\t]+)\t(?P<resp_p>\d+)\t(?P<user>[^\t]*)\t(?P<password>[^\t]*)\t"
+        r"(?P<command>[A-Z]{3,4})\t(?P<arg>[^\t]*)\t(?P<mime_type>[^\t]*)\t(?P<file_size>[^\t]*)\t"
+        r"(?P<reply_code>\d{3}|-)\t(?P<reply_msg>[^\t]*)\t(?P<passive>[TF-])\t"
+        r"(?P<data_orig_h>[^\t]*)\t(?P<data_resp_h>[^\t]*)\t(?P<data_resp_p>[^\t]*)\t"
+        r"(?P<fuid>[^\t]*)$")),
+])
+#   - Message: none of these five formats have a usable free-text
+#     message field on their own -- same "no message field" situation
+#     as every other Zeek data-row format above -- normalizer.py builds
+#     a clean, readable message from the real captured fields for each.
+#   - Severity: none have a `level` group (Zeek has no severity concept
+#     here either) -- see normalizer.py's format-scoped fallbacks for
+#     smtp.log's `last_reply` reply-code bucket, ssh.log's `status`,
+#     tunnel.log's `action`, signatures.log's `note` (every row here is
+#     already a matched signature by definition, same "no
+#     truly-nothing-happened value" floor as notice.log/
+#     snort_fast_alert), and ftp.log's `reply_code` bucket (same
+#     2xx/3xx-vs-4xx-vs-5xx shape as http.log/smtp.log above).
+#   - Honestly disclosed: field names for all five come from Zeek's own
+#     documented, versioned schema (matching the app_stats.log/
+#     loaded_scripts.log capture's own era), not a live `#fields`
+#     header this specific export happened to omit -- cross-checked
+#     field-by-field against real content wherever a column's real
+#     values could only make sense in one place (status/reply codes,
+#     real command tokens, a real bool, a real enum), not blindly
+#     assumed from field count alone.
+#
+# Two of these five (found via a real collision, not guessed, same
+# discipline as US-68's weird.log/dhcp.log fix above): tunnel.log is
+# exactly 8 tab-separated fields, the same real count as the existing
+# zeek_modbus_data_row (US-27) -- and ftp.log is exactly 19, the same
+# real count as the existing zeek_ssl_data_row (US-68). Both of those
+# earlier patterns use fully generic `[^\t]+` groups for every field
+# after the connection 4-tuple, so a real tunnel.log/ftp.log row also
+# satisfies them -- and since `_match_format()` (parser_layer.py) is a
+# strict first-match-wins scan over `LOG_FORMATS` in list order, and
+# zeek_modbus_data_row/zeek_ssl_data_row were both registered earlier
+# in this file (US-27/US-68 predate this one), every real tunnel.log/
+# ftp.log row was being silently mis-matched as one of those two
+# instead, confirmed directly against Gal's complete real files (0
+# rows reaching zeek_tunnel_data_row/zeek_ftp_data_row, 100% intercepted
+# by zeek_modbus_data_row/zeek_ssl_data_row respectively) before this
+# fix. zeek_tunnel_data_row/zeek_ftp_data_row above are ALREADY
+# correctly anchored to real, distinguishing content (tunnel.log's
+# `Tunnel::`-prefixed enums; ftp.log's `[A-Z]{3,4}` command verb) --
+# but tightening the newer, later-registered pattern alone can never
+# fix a first-match-wins collision against an earlier, looser one, so
+# this reorders `zeek_tunnel_data_row`/`zeek_ftp_data_row` to the very
+# front of `LOG_FORMATS`, deliberately WITHOUT touching
+# zeek_modbus_data_row/zeek_ssl_data_row's own already-shipped,
+# real-data-tested patterns at all (same "don't touch what isn't being
+# fixed" discipline as apache_error_log's dead-function precedent).
+# Verified safe in both directions against Gal's complete real files:
+# every real tunnel.log/ftp.log row now reaches its own new format
+# (0 still intercepted by modbus/ssl), and every real modbus.log/ssl.log
+# row still correctly reaches its own original format (0 newly
+# intercepted by tunnel/ftp) -- their own real, distinguishing field
+# shapes (modbus's `func`/`exception` tokens never start with
+# "Tunnel::"; ssl.log's real `command`-position column, `server_name`,
+# is always an IP address, a domain, or "-", never a bare 3-4 letter
+# uppercase FTP verb) make the two truly disjoint, not just narrowly
+# non-colliding on today's sample.
+_us75_reordered = {"zeek_tunnel_data_row", "zeek_ftp_data_row"}
+_us75_moved = [(n, p) for n, p in LOG_FORMATS if n in _us75_reordered]
+_us75_rest = [(n, p) for n, p in LOG_FORMATS if n not in _us75_reordered]
+_us75_modbus_idx = next(i for i, (n, _) in enumerate(_us75_rest) if n == "zeek_modbus_data_row")
+LOG_FORMATS[:] = _us75_rest[:_us75_modbus_idx] + _us75_moved + _us75_rest[_us75_modbus_idx:]
+del _us75_reordered, _us75_moved, _us75_rest, _us75_modbus_idx
+
+# Added 2026-09-03 (US-82, per Gal: real honeypot.json upload -- 447MB,
+# 994,692 lines, a MongoDB extended-JSON NDJSON export from an
+# hpfeeds-based honeypot network -- plus a screenshot showing every row
+# landing as UNKNOWN severity with the raw JSON dumped into Message; then
+# directly: "Please add US to add support in parsing of honeypot logs
+# lines"). See honeypot_ingest.py's own module docstring for the full
+# real-evidence writeup (per-channel field breakdown, presence/
+# nullability, why this needed a NEW ingestion module rather than just new
+# LOG_FORMATS patterns).
+#
+# These 6 patterns do NOT match honeypot.json's own raw physical lines
+# (those are JSON objects, `{"_id": ...`) -- they match the fixed,
+# deterministic single-line-per-record text honeypot_ingest.py itself
+# synthesizes from each record's real JSON content (one real `channel`
+# value's worth of records at a time, run through this same LOG_FORMATS/
+# ParserLayer/Normalizer pipeline exactly like every other Source). Every
+# field captured here is copied verbatim from the real JSON payload (never
+# fabricated); nothing in this module's design guesses at content that
+# wasn't actually present in Gal's real file.
+#
+# Severity/Message: no `level` group in any of the 6 (none of these 6
+# real channels carries a severity word at all -- same situation as this
+# codebase's other structured/JSON-derived formats) -- see normalizer.py's
+# own per-format severity blocks (search for "US-82") for each channel's
+# real, mechanically-extractable severity signal and the reasoning behind
+# it, and normalizer.py's own per-format message-building blocks for how
+# each format's Message column is assembled from these captured fields.
+LOG_FORMATS.extend([
+    ("honeypot_glastopf_event", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})\s+"
+        r"channel=glastopf\.events\s+"
+        r"pattern=(?P<pattern>\S+)\s+"
+        r"src=(?P<source_ip>\S+)\s+"
+        r"src_port=(?P<source_port>\S+)\s+"
+        r"request_url=\"(?P<request_url>[^\"]*)\"\s+"
+        r"request_line=\"(?P<request_line>[^\"]*)\"$")),
+
+    ("honeypot_amun_event", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})\s+"
+        r"channel=amun\.events\s+"
+        r"conn_type=(?P<conn_type>\S+)\s+"
+        r"attacker=(?P<attacker_ip>\S+):(?P<attacker_port>\S+)\s+"
+        r"victim=(?P<victim_ip>\S+):(?P<victim_port>\S+)\s+"
+        r"vuln=\"(?P<vuln_name>[^\"]*)\"\s+"
+        r"shellcode=\"(?P<shellcode_name>[^\"]*)\"\s+"
+        r"download=\"(?P<download_method>[^\"]*)\"$")),
+
+    ("honeypot_snort_alert", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})\s+"
+        r"channel=snort\.alerts\s+"
+        r"priority=(?P<priority>\S+)\s+"
+        r"proto=(?P<proto>\S+)\s+"
+        r"src=(?P<source_ip>\S+):(?P<source_port>\S+)\s+"
+        r"dst=(?P<destination_ip>\S+):(?P<destination_port>\S+)\s+"
+        r"classification=\"(?P<classification>[^\"]*)\"\s+"
+        r"signature=\"(?P<signature>[^\"]*)\"\s+"
+        r"sid=(?P<sid>\S+)$")),
+
+    ("honeypot_dionaea_connection", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})\s+"
+        r"channel=dionaea\.connections\s+"
+        r"conn_type=(?P<conn_type>\S+)\s+"
+        r"protocol=(?P<protocol>\S+)\s+"
+        r"transport=(?P<transport>\S+)\s+"
+        r"local=(?P<local_host>\S+):(?P<local_port>\S+)\s+"
+        r"remote=(?P<remote_host>\S+):(?P<remote_port>\S+)\s+"
+        r"remote_hostname=\"(?P<remote_hostname>[^\"]*)\"$")),
+
+    ("honeypot_dionaea_capture", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})\s+"
+        r"channel=dionaea\.capture\s+"
+        r"src=(?P<source_addr>\S+):(?P<source_port>\S+)\s+"
+        r"dst=(?P<dest_addr>\S+):(?P<dest_port>\S+)\s+"
+        r"md5=(?P<md5>\S+)\s+"
+        r"sha512=(?P<sha512>\S+)\s+"
+        r"url=\"(?P<url>[^\"]*)\"$")),
+
+    ("honeypot_mwbinary_capture", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})\s+"
+        r"channel=mwbinary\.dionaea\.sensorunique\s+"
+        r"bytes=(?P<byte_count>\d+)\s+"
+        r"preview=(?P<preview>\S+)$")),
 ])
 
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------

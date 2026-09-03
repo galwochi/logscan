@@ -250,3 +250,69 @@ def test_non_csv_extension_is_never_treated_as_a_bundle(tmp_path):
     path = tmp_path / "complex_network_logs.txt"
     path.write_text(_REAL_CSV_TEXT, encoding="utf-8")
     assert try_ingest_csv_bundle(str(path)) is None
+
+
+class TestReferenceFileSourcesStreamingFix:
+    """2026-08-31 fix -- same root cause/fix as
+    archive_ingest.py's own TestReferenceFileSourcesStreamingFix (see
+    that class's docstring for the full real-evidence writeup): in
+    STREAMING mode (on_chunk given, the real code path IngestWorker
+    actually uses), a bundle member/vendor group that's entirely
+    unrecognized (e.g. a "Notes" vendor whose message column is all
+    plain prose, not a real log line) was reported in
+    `reference_file_sources` under the wrong source -- the ephemeral
+    temp-extraction path instead of the real, stable
+    `<bundle_path>::<member_name>` identity every actually-stored
+    record's own `.source` field uses -- so the later database retag
+    always matched 0 rows for that member."""
+
+    def test_unrecognized_vendor_reference_file_source_matches_its_real_stored_records(self, tmp_path):
+        path = tmp_path / "bundle.csv"
+        path.write_text(
+            "Vendor,Log Message\n"
+            "Notes,This is not a real vendor log line at all.\n"
+            "pfSense,\"Jun  8 14:45:00 127.0.0.1 filterlog: 5,,0,pfsense,wan,match,block,in,4,"
+            "0x0,,64,12345,0,DF,6,tcp,40,192.0.2.50,198.51.100.10,45124,22,0,S\"\n",
+            encoding="utf-8",
+        )
+
+        collected_chunks = []
+        result = try_ingest_csv_bundle(str(path), on_chunk=collected_chunks.append, chunk_size=1)
+
+        assert result is not None
+        assert not result.error
+        assert result.reference_file_sources, "the 'notes' vendor should be reported as a reference file"
+
+        stored_sources = {r.source for chunk in collected_chunks for r in chunk}
+        for ref_source in result.reference_file_sources:
+            assert ref_source in stored_sources, (
+                f"reference_file_sources entry {ref_source!r} does not match any "
+                f"real stored record source {stored_sources!r} -- the retag would "
+                f"match 0 rows"
+            )
+
+    def test_unrecognized_vendor_reference_file_source_is_the_stable_bundle_relative_name(self, tmp_path):
+        path = tmp_path / "bundle.csv"
+        path.write_text(
+            "Vendor,Log Message\nNotes,Just documentation, no log lines at all.\n",
+            encoding="utf-8",
+        )
+
+        result = try_ingest_csv_bundle(str(path), on_chunk=lambda chunk: None, chunk_size=1)
+
+        assert result is not None
+        assert result.reference_file_sources == [f"{path}::notes"]
+
+    def test_recognized_vendor_is_not_reported_as_a_reference_file(self, tmp_path):
+        path = tmp_path / "bundle.csv"
+        path.write_text(
+            "Vendor,Log Message\n"
+            "pfSense,\"Jun  8 14:45:00 127.0.0.1 filterlog: 5,,0,pfsense,wan,match,block,in,4,"
+            "0x0,,64,12345,0,DF,6,tcp,40,192.0.2.50,198.51.100.10,45124,22,0,S\"\n",
+            encoding="utf-8",
+        )
+
+        result = try_ingest_csv_bundle(str(path), on_chunk=lambda chunk: None, chunk_size=1)
+
+        assert result is not None
+        assert result.reference_file_sources == []

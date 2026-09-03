@@ -61,7 +61,7 @@ import zipfile
 import py7zr
 import pytest
 
-from logscan_desktop_app.archive_ingest import is_archive_path
+from logscan_desktop_app.archive_ingest import ingest_archive, is_archive_path
 from logscan_desktop_app.ingest_pipeline import ingest_file
 
 # Real pfSense sample lines, verbatim, from US-25's own real evidence
@@ -387,3 +387,84 @@ def test_archive_with_one_bad_member_does_not_lose_the_good_members(tmp_path):
     assert not result.error
     sources = {r.source.rsplit("/", 1)[-1] for r in result.records}
     assert "good.log" in sources
+
+
+class TestReferenceFileSourcesStreamingFix:
+    """2026-08-31 fix: a non-log member inside an archive (e.g. a real
+    README.md, all prose, no log lines) is entirely `unrecognized`, so
+    US-25's mechanism reports it via `IngestResult.reference_file_sources`
+    for the caller to later tag `reference_file` in the database. In
+    STREAMING mode (on_chunk given -- the real code path IngestWorker
+    actually uses, per US-40), that list held the wrong value: the
+    ephemeral temp-extraction path (e.g. a random `/tmp/tmpXXXXXXXX.txt`
+    name) instead of the real, stable `<archive_path>/<member_name>`
+    identity every actually-stored record's own `.source` field uses --
+    so `SearchService.retag_source_as_reference_file()` always matched 0
+    rows for that member, and it stayed shown as UNKNOWN severity forever
+    instead of the correct `reference_file`/"N/A". Root-caused from
+    ingest_pipeline.py's `_ingest_file_streaming()`: `first_source` is
+    captured as a plain string from the first record's `.source` BEFORE
+    the caller's per-chunk rewrite (`_rewrite_records_for_member()`) ever
+    runs, so mutating a later record's `.source` in place can never
+    retroactively correct it.
+
+    These tests use `ingest_archive()` directly with a real `on_chunk`
+    callback (not `ingest_file()`, which only exercises archives through
+    its own non-streaming default) so the actual buggy code path is
+    exercised, not just the already-correct non-streaming one covered by
+    `test_archive_with_one_bad_member_does_not_lose_the_good_members`
+    above."""
+
+    def test_non_log_member_reference_file_source_matches_its_real_stored_records(self, tmp_path):
+        path = tmp_path / "b.zip"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(
+                "README.md",
+                "This project ingests log files.\n"
+                "It is not itself a log file -- just prose documentation.\n"
+                "No timestamps, no severity levels, nothing to parse here.\n",
+            )
+            zf.writestr("good.log", _PFSENSE_FILTERLOG_PASS)
+
+        collected_chunks = []
+        result = ingest_archive(str(path), on_chunk=collected_chunks.append, chunk_size=1)
+
+        assert not result.error
+        assert result.reference_file_sources, "README.md should be reported as a reference file"
+
+        # This is the actual bug: every entry in reference_file_sources
+        # must be a source that a real stored record was actually tagged
+        # with -- otherwise the later database UPDATE matches 0 rows.
+        stored_sources = {r.source for chunk in collected_chunks for r in chunk}
+        for ref_source in result.reference_file_sources:
+            assert ref_source in stored_sources, (
+                f"reference_file_sources entry {ref_source!r} does not match any "
+                f"real stored record source {stored_sources!r} -- the retag would "
+                f"match 0 rows"
+            )
+
+    def test_non_log_member_reference_file_source_is_the_stable_archive_relative_name(self, tmp_path):
+        # More specific than the round-trip check above: the reported
+        # source must be exactly "<archive_path>/<member_name>", not the
+        # ephemeral temp-extraction path -- confirms the fix, not just
+        # that SOME consistent (but still wrong) value is used everywhere.
+        path = tmp_path / "b.zip"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("README.md", "Just documentation, no log lines at all.\n")
+
+        result = ingest_archive(str(path), on_chunk=lambda chunk: None, chunk_size=1)
+
+        assert result.reference_file_sources == [f"{path}/README.md"]
+
+    def test_real_log_member_is_not_reported_as_a_reference_file(self, tmp_path):
+        # A member with at least one real recognized log line must NOT
+        # appear in reference_file_sources at all (US-25's all-or-nothing
+        # rule) -- confirms the fix didn't accidentally start reporting
+        # every member.
+        path = tmp_path / "b.zip"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("good.log", _PFSENSE_FILTERLOG_PASS)
+
+        result = ingest_archive(str(path), on_chunk=lambda chunk: None, chunk_size=1)
+
+        assert result.reference_file_sources == []

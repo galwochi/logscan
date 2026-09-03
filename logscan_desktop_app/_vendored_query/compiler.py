@@ -72,9 +72,29 @@ def _parse_time_value(field_name: str, value: str) -> str:
 # means. `json_each()` on the tags column mirrors the same technique
 # `store.py`'s `retag_source_as_reference_file()` already uses for exact
 # tag membership, so this isn't a new pattern for this codebase.
-_REFERENCE_FILE_TAG_SQL = (
-    "EXISTS (SELECT 1 FROM json_each(lr.tags) WHERE json_each.value = 'reference_file')"
-)
+#
+# UPDATE 2026-08-24 (v4.9.73, per Gal's real logscan.log: `search:
+# 2000/22650 matches in 4.126s`, growing to 7.727s as his live conn.log
+# import grew the table further -- his own default Log Explorer view,
+# `severity:n/a or severity:unknown`). Root cause: `EXISTS(json_each(...))`
+# can never use an index -- there is no way to index a JSON array column
+# for membership tests -- and OR'd against the indexed `severity:unknown`
+# half, SQLite's OR optimization can't combine one indexed + one
+# un-indexable predicate into a rowid union, so the un-indexable half
+# poisons the whole WHERE clause into a full table scan (`SCAN lr`)
+# regardless of how selective the indexed half alone would have been.
+# Fixed by mirroring the tags JSON array with a real, indexed
+# `is_reference_file` column on `log_records`, kept in sync at write time
+# -- see `_vendored_storage/store.py`'s `_insert_row()`/
+# `retag_source_as_reference_file()` and `_vendored_storage/schema.py`'s
+# `ensure_reference_file_index()` (which also covers the backfill needed
+# for rows written before this column existed, and the narrow,
+# self-correcting window that backfill leaves -- see that function's own
+# docstring). `lr.is_reference_file = 1` is a plain, indexed equality
+# comparison, so now BOTH halves of the `severity:N/A or
+# severity:unknown` OR are index-eligible and SQLite's OR optimization
+# applies -- no more full table scan.
+_REFERENCE_FILE_TAG_SQL = "lr.is_reference_file = 1"
 
 
 def _compile_field(node: Field):

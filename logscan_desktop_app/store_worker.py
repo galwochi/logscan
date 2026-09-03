@@ -141,5 +141,17 @@ class StoreWorker(QThread):
                 elapsed,
             )
         else:
-            logger.info("Stored %d records for %s in %.2fs (background thread)", stored, self._filename, elapsed)
+            # Bumped INFO -> WARNING 2026-08-24, per Gal: "please add to
+            # app logs the total duration of every imported files with
+            # name and duration time" -- see ingest_worker.py's equivalent
+            # line (same date) for the full reasoning; wording kept
+            # deliberately consistent between the two so both are easy to
+            # find with the same grep regardless of which import path a
+            # given file went through.
+            logger.warning(
+                "Import finished: %s -- %d records in %.2fs (background/direct store path)",
+                self._filename,
+                stored,
+                elapsed,
+            )
         self.finished_ok.emit(stored, self._cancel_requested)

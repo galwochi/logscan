@@ -45,7 +45,10 @@ class DistinctSourcesWorker(QThread):
     def run(self) -> None:  # noqa: D102 -- QThread override
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False (2026-08-24): see schema.connect()'s
+            # own docstring -- pure-read, opened-and-closed-every-call
+            # connection; not this call's job to checkpoint the WAL.
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             sources: List[str] = search_service.distinct_sources()
         except Exception as exc:
             logger.exception("DistinctSourcesWorker: background read failed")

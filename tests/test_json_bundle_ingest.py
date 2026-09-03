@@ -221,3 +221,71 @@ def test_non_json_extension_is_never_treated_as_a_bundle(tmp_path):
     path = tmp_path / "complex_network_logs.txt"
     path.write_text(json.dumps(_REAL_BUNDLE), encoding="utf-8")
     assert try_ingest_json_bundle(str(path)) is None
+
+
+class TestReferenceFileSourcesStreamingFix:
+    """2026-08-31 fix -- same root cause/fix as
+    archive_ingest.py's own TestReferenceFileSourcesStreamingFix (see
+    that class's docstring for the full real-evidence writeup): in
+    STREAMING mode (on_chunk given, the real code path IngestWorker
+    actually uses), a bundle member that's entirely unrecognized (e.g. a
+    "vendor" key whose lines are all plain prose, not real log lines) was
+    reported in `reference_file_sources` under the wrong source -- the
+    ephemeral temp-extraction path instead of the real, stable
+    `<bundle_path>::<member_name>` identity every actually-stored
+    record's own `.source` field uses -- so the later database retag
+    always matched 0 rows for that member."""
+
+    def test_unrecognized_member_reference_file_source_matches_its_real_stored_records(self, tmp_path):
+        path = tmp_path / "bundle.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "notes": [
+                        "This bundle key is not a real vendor log at all.",
+                        "Just plain prose lines, no timestamps or severities.",
+                    ],
+                    "pfsense": [_REAL_BUNDLE["pfsense"][0]],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        collected_chunks = []
+        result = try_ingest_json_bundle(str(path), on_chunk=collected_chunks.append, chunk_size=1)
+
+        assert result is not None
+        assert not result.error
+        assert result.reference_file_sources, "the 'notes' member should be reported as a reference file"
+
+        stored_sources = {r.source for chunk in collected_chunks for r in chunk}
+        for ref_source in result.reference_file_sources:
+            assert ref_source in stored_sources, (
+                f"reference_file_sources entry {ref_source!r} does not match any "
+                f"real stored record source {stored_sources!r} -- the retag would "
+                f"match 0 rows"
+            )
+
+    def test_unrecognized_member_reference_file_source_is_the_stable_bundle_relative_name(self, tmp_path):
+        path = tmp_path / "bundle.json"
+        path.write_text(
+            json.dumps({"notes": ["Just documentation, no log lines at all."]}),
+            encoding="utf-8",
+        )
+
+        result = try_ingest_json_bundle(str(path), on_chunk=lambda chunk: None, chunk_size=1)
+
+        assert result is not None
+        assert result.reference_file_sources == [f"{path}::notes"]
+
+    def test_recognized_member_is_not_reported_as_a_reference_file(self, tmp_path):
+        path = tmp_path / "bundle.json"
+        path.write_text(
+            json.dumps({"pfsense": [_REAL_BUNDLE["pfsense"][0]]}),
+            encoding="utf-8",
+        )
+
+        result = try_ingest_json_bundle(str(path), on_chunk=lambda chunk: None, chunk_size=1)
+
+        assert result is not None
+        assert result.reference_file_sources == []

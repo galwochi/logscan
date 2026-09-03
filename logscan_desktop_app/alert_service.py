@@ -342,14 +342,31 @@ class AlertService:
         (the watcher-observed time, not the log's own claimed event time)
         -- see alert_rules.py's module docstring. Only ever considers
         sources that have had at least one record, ever (a source that's
-        never sent anything isn't "silent", it's simply not in use)."""
+        never sent anything isn't "silent", it's simply not in use).
+
+        UI-freeze fix, 2026-08-31 (real py-spy evidence from Gal's own
+        machine -- see search_service.latest_ingested_at_by_source()'s
+        own docstring for the full root-cause writeup): a rule with no
+        `source` configured used to call latest_ingested_at(source=...)
+        ONCE PER DISTINCT SOURCE (Gal's own database had 998 of them --
+        confirmed via his own Explorer screenshot the same session),
+        i.e. roughly a thousand separate SQL queries every evaluation
+        cycle, each one contending with whatever import is concurrently
+        writing to the same database. Now a single batched query
+        (`latest_ingested_at_by_source()`) does the exact same job --
+        same table, same MAX(ingested_at), same "only sources with at
+        least one record" contract -- in one round trip instead of N.
+        The `configured_source` (single-source rule) path is unaffected
+        -- it was already O(1) and stays exactly as it was."""
         silence_minutes = int(rule.params.get("silence_minutes", 60))
         configured_source = rule.params.get("source") or None
-        sources = [configured_source] if configured_source else self._search_service.distinct_sources()
+        if configured_source:
+            latest_by_source = {configured_source: self._search_service.latest_ingested_at(source=configured_source)}
+        else:
+            latest_by_source = self._search_service.latest_ingested_at_by_source()
         now_unix = now.timestamp()
         triggers = []
-        for source in sources:
-            latest = self._search_service.latest_ingested_at(source=source)
+        for source, latest in latest_by_source.items():
             if latest is None:
                 continue
             silent_minutes = (now_unix - latest) / 60.0

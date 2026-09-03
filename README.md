@@ -7778,7 +7778,5712 @@ want "only tagged rows, of any kind."
    other row visible) -- the fix only changes what "1 or more checked"
    means, not "0 checked".
 
+## v4.9.61 -- US-55 correction: "every Tag box checked" reverted to mean "no filter", not "tagged rows only" (2026-08-23, real bug per Gal, same day as v4.9.60)
+
+v4.9.60's US-55 fix corrected the original bug (checking 2+ Tag boxes
+silently applying no filter at all) but introduced a new, more subtle
+one in the same area. Gal pushed on the fix immediately with a real
+screenshot: Severity all 4 checked, Source all 35, Tags all 7 checked,
+query blank -- "0 matching records", despite Issues/Alert Center
+badges showing hundreds of real issues/alerts, proving the database
+was very much not empty.
+
+**Root cause.** v4.9.60's `_search()` treated `tags` with a true OR
+across whatever was checked, and *deliberately* did NOT collapse
+"every known tag checked" down to "no filter" -- reasoned (in that
+version's own writeup) that unlike severity/source, where every record
+always has exactly one value, a record can carry zero tags, so
+"match any of these N tags" is a real, narrower filter even when N is
+every tag that exists. That reasoning was internally consistent but
+wrong about what a user actually expects: checking every box in every
+filter group at once is a natural "clear all my filters" gesture, not
+a request to narrow down to a special subset. Gal's own
+`logscan.log` proved it out directly:
+`tags=['unrecognized', 'multiline', 'timestamp_fallback',
+'reference_file', 'timestamp_from_filename', 'blank_line',
+'no_native_severity'] ... search: 0/0 matches` -- his freshly-ingested
+HPC.log + partial Zookeeper.log data genuinely had zero rows carrying
+any of those 7 tags at that point, so "match only tagged rows"
+matched correctly, but uselessly, nothing. A follow-up screenshot from
+Gal (6 of 7 boxes checked, one unchecked) confirmed the OR-narrowing
+logic itself was working exactly as intended for a real subset
+selection -- "2,000 matching records" for `severity:N/A OR
+severity:unknown` -- which pinpointed the bug specifically to the
+"every box checked" edge case, not the OR mechanism.
+
+**Fix.** `search_service.py`'s `_search()` now checks whether the
+passed `tags` covers every entry in `KNOWN_TAGS`; if so it behaves
+exactly like `tags=None` (no tag-based filtering of any kind, and no
+default-hide of the two normally-hidden tags either) -- the same
+"every box checked == no filter" convention severities/sources already
+use. A proper subset (anything short of every known tag) still narrows
+to rows carrying any of the checked tags, unchanged from v4.9.60.
+`explorer_view.py` needed no logic change -- it already passed every
+checked tag straight through; only its explanatory comment needed
+correcting.
+
+**Test steps:**
+1. `python -m pytest tests/test_search_service.py -v` -- confirms
+   checking every known tag returns every record (tagged and
+   untagged, including rows normally hidden by default), while
+   checking a proper subset still excludes untagged rows (narrowing,
+   unchanged).
+2. `python -m pytest tests/test_explorer_filters.py -v` -- end-to-end:
+   checks every Tag checkbox and confirms BOTH a normally-hidden row
+   and a plain untagged row now appear together, then confirms
+   unchecking every box returns to the ordinary default view.
+3. `python -m pytest tests/ -v` -- confirms the full suite (683 tests,
+   up from 682) passes with no regressions.
+4. Manually: in Log Explorer, check every Severity, every Source, and
+   every Tag box at once against a real database, with an empty query
+   box -- confirm this shows the full record count, not "0 matching
+   records".
+5. Manually: check a proper subset of Tag boxes (not all of them, as
+   in Gal's own follow-up screenshot) and confirm it still narrows
+   correctly to rows carrying any of the checked tags.
+
+## v4.9.62 -- Fix: dragging the separator between the results table and the Record detail panel did nothing (2026-08-23)
+
+Gal reported "please fix the expand of record details window." Two
+follow-up clarifying questions narrowed this down: not the Collapse/
+Expand button (that toggle already works fine and is unchanged), not
+the whole app window's maximize/resize -- specifically the draggable
+splitter handle ("the separator") between the results table and the
+Record detail panel, added back in v4.9 ("bottom window get cut need
+to enlarge it") so Gal could give either pane more room. His answer:
+"the separator" -- dragging it produces no visible effect at all.
+
+**Root cause, confirmed by directly measuring real Qt size hints, not
+guessed from the screenshot alone.** The results table and Filters
+sidebar sit side by side inside `results_container`, the splitter's
+FIRST pane; the Record detail panel is the SECOND pane, and
+`_explorer_splitter.setChildrenCollapsible(False)` (deliberate, so
+neither pane can be dragged away to nothing). Unlike the Record
+detail panel's own content (which was already wrapped in a
+`QScrollArea` back in v4.9, `detail_scroll`, specifically so a long
+"Surrounding log context" couldn't force everything else off-screen),
+the Filters sidebar's content (`filter_panel_content` -- Severity,
+Source, all 7 Tag checkboxes, and the Time range block, all expanded,
+nothing scrollable) was added directly into the layout with no such
+wrapper. As more filters were added over time (Tags in v4.9.21, Time
+range, etc.), that content's own real minimum height grew to roughly
+700px. Because it lives inside the splitter's first pane, that ~700px
+became part of `results_container`'s own reported `minimumSizeHint` --
+measured directly at 723px, against a splitter that only had 703px of
+real height to work with. With `setChildrenCollapsible(False)`
+forbidding either pane from shrinking below its own minimum, once the
+first pane's minimum alone met or exceeded the splitter's total
+height, there was zero slack of any kind left to redistribute: every
+`moveSplitter()` call (the same call a real mouse drag makes,
+confirmed by driving it programmatically) produced the exact same
+pair of sizes regardless of where the handle was dropped -- both
+panes pinned to their bare minimums, which is exactly "I drag it and
+nothing happens."
+
+**Fix.** `_build_filter_panel()` (views/explorer_view.py) now wraps
+`filter_panel_content` in its own `QScrollArea`
+(`self.filter_panel_scroll`, `setWidgetResizable(True)`, no frame) --
+the identical technique already used for the Record detail panel's own
+content, applied to the one place it was still missing. This lets the
+Filters sidebar be given LESS than its full natural height by the
+splitter (reachable via internal scrolling if the results/detail split
+leaves it little room) instead of demanding a fixed, ever-growing
+minimum no matter what. Confirmed directly: after the wrap,
+`results_container`'s `minimumSizeHint` dropped from 723px to 220px,
+and `moveSplitter()` calls to different target positions produced
+correctly different, proportional sizes instead of the same frozen
+pair every time. The Collapse/Expand toggle for the Filters panel
+(`_toggle_filter_panel_collapsed`) is unchanged -- it still hides/shows
+`filter_panel_content` directly, which now simply lives inside the new
+scroll area rather than directly in the panel's layout.
+
+**Test evidence.** New
+`test_dragging_the_separator_between_results_and_detail_actually_resizes_them`
+in `tests/test_explorer_filters.py` drives the splitter the same way a
+real drag does (`QSplitter.moveSplitter()`) to two very different
+target positions and asserts the resulting pane sizes actually differ
+-- confirmed this test fails without the fix (both drags produce an
+identical `[723, 126]` pair) and passes with it. It also asserts
+`results_container`'s `minimumSizeHint` stays under 300px, as a direct
+regression guard: if the Filters sidebar ever grows more controls in
+the future and loses its scrollability again, this test will fail
+before Gal ever has to notice by hand.
+
+**Full suite:** 684 tests total, up from 683 in v4.9.61 (1 new).
+Version bumped to 4.9.62 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_explorer_filters.py -v` -- confirm
+   the new
+   `test_dragging_the_separator_between_results_and_detail_actually_resizes_them`
+   test passes.
+2. Run `python -m pytest tests/ -v` -- confirm all 684 tests pass (up
+   from 683 in v4.9.61), no regressions.
+3. Manually, in Log Explorer: click any row so the Record detail panel
+   is showing. Hover the thin horizontal bar directly between the
+   results table and the "Record detail" header until the cursor
+   changes to a resize cursor, then drag it up and down. Confirm the
+   results table and Record detail panel actually grow and shrink as
+   you drag, in both directions.
+4. Confirm the Filters sidebar (Severity/Source/Tags/Time range) still
+   works exactly as before: all its checkboxes and the Time range
+   fields still filter correctly, and its own "▲ Collapse"/"▼ Expand"
+   button still hides/shows the whole filter list. If the sidebar ever
+   needs more vertical room than the panel currently has, confirm it
+   now scrolls internally (a scrollbar appears) instead of pushing
+   other content off-screen.
+5. Drag the results/detail separator to give the Record detail panel a
+   lot more room, then click through a few different rows -- confirm
+   your chosen split size is remembered as you click different rows
+   (matches the existing behavior from v4.9).
+
+## v4.9.63 -- Fix: re-adding an already-imported, OneDrive-synced file could waste ~7 minutes fully re-parsing it (2026-08-23)
+
+Gal pasted a real logscan.log excerpt and asked "IS THIS NOEMAL?": a
+220MB `access.log`, re-added via Add Logs, storing `0/20000` new records
+in EVERY single 20,000-record chunk, 13 chunks in a row over roughly 7
+minutes -- plus, in the same excerpt, an ordinary search that took 23.7
+seconds and a row click that took 9.6 seconds, both while that re-parse
+was still running in the background.
+
+**Investigation.** Confirmed with Gal directly first: no new data was
+expected -- he'd re-added files already imported earlier. That ruled out
+data loss immediately (the per-record id-based dedup this app has always
+had is exactly why every record correctly came back as "already
+present": 0 new is the *safe* outcome here, never silent loss). What
+still needed explaining was why AddLogsView's existing "skip
+already-imported, unchanged files" optimization (added 2026-08-16
+specifically to avoid this exact wasted-work pattern) didn't fire at
+all. A second, fuller logscan.log Gal uploaded on request showed the
+answer directly: earlier the same evening, the SAME 9 files were
+correctly skipped in well under a second ("9 of 9 path(s) skipped as
+already-imported/unchanged") -- proving the skip mechanism itself works.
+The one file that DIDN'T skip, `access.log`, lives at
+`C:/Users/galwo/OneDrive/Documents/Log_examples/access.log` -- inside a
+OneDrive-synced folder.
+
+**Root cause.** `AddLogsView._should_skip_unchanged()` decided "unchanged"
+purely by comparing a file's exact `(size, mtime)` against what was
+recorded the last time it was fully imported. OneDrive (like other
+cloud-sync clients) is well known to touch a file's modified-time during
+its own sync/hydration cycle without changing a single byte of its real
+content -- and an exact mtime match has zero tolerance for that: any
+difference at all, for any reason, forces a full re-parse, no matter how
+large the file or how certain the content actually is unchanged. For a
+220MB file, that full re-parse (reading, normalizing, and attempting to
+store every record, even though every single one turns out to already
+exist) took roughly 7 minutes -- and the real, concurrent database writes
+that re-parse generated are also why the search and row-click in the
+same excerpt were unusually slow: the same lock/WAL-contention pattern
+already root-caused elsewhere in this project (the Acknowledge-button
+delay investigation), here self-inflicted by needless work.
+
+**Fix.** Added a fallback specifically for "size still matches exactly,
+but mtime doesn't": instead of giving up and doing a full re-parse,
+compare the file's actual content via a fast whole-file hash
+(`search_service.hash_file_contents()`, stdlib `blake2b`, no new
+dependency) against a hash recorded the last time this exact file was
+fully imported. If they match, the file is genuinely unchanged --
+skipped, exactly like the existing fast path, with the recorded mtime
+quietly refreshed so the *next* check on this file is instant again (no
+re-hashing). If they don't match (or size itself differs, as before),
+it's treated as changed and fully re-ingested, same as always. The hash
+itself is computed on `IngestWorker`'s own background thread, right
+after a file finishes ingesting successfully -- never on the UI thread --
+so a brand-new import's cost is unaffected either way; the one place
+this fix does add a real, synchronous cost is the fallback check itself
+(a full sequential read of the file, on the main thread, only when size
+matches but mtime doesn't) -- a few seconds even for a very large file
+on any real disk, a small and clearly-scoped trade against the multi-
+minute full parse-and-discard cycle it replaces. `ingested_files` (the
+small table this lives in) gained a new `content_hash` column via a
+guarded `ALTER TABLE`, so Gal's real, already-populated database migrates
+in place with no data loss -- existing rows simply have no hash yet
+until the next time each file is fully re-imported.
+
+**Test evidence.** 11 new tests: `test_search_service.py` covers
+`hash_file_contents()` directly (stable for identical bytes, unaffected
+by mtime alone, genuinely different for same-length-but-different
+content, `None` for a missing file), the new `file_content_hash()`
+accessor, `record_file_fingerprint()`'s hash round-trip -- including the
+critical regression guard that omitting `content_hash` on an update
+(the mtime-only refresh) never wipes out a previously recorded hash --
+and the `ALTER TABLE` migration running correctly against a database
+created before this fix existed. `test_add_logs.py` covers the real
+end-to-end behavior: a file with its mtime touched but content
+unchanged is skipped without a real re-parse (confirmed this test
+actually fails without the fix -- reproducing the exact bug), and a
+file that's genuinely different content at the exact same byte length
+(one digit flipped in place) is correctly NOT skipped, proving the
+fallback compares real content, not just size.
+
+**Full suite:** 695 tests total, up from 684 in v4.9.62 (11 new).
+Version bumped to 4.9.63 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_search_service.py -v` -- confirm all
+   the new `hash_file_contents`/`file_content_hash`/
+   `record_file_fingerprint` tests pass, including the migration test
+   against a pre-existing database.
+2. Run `python -m pytest tests/test_add_logs.py -v` -- confirm the two
+   new tests pass (mtime-touched-but-unchanged is skipped; genuinely
+   different same-size content is not skipped).
+3. Run `python -m pytest tests/ -v` -- confirm all 695 tests pass (up
+   from 684 in v4.9.62), no regressions.
+4. Manually: add a real file via Add Logs, let it finish, then touch
+   just its modified-time without changing its content (on Windows,
+   PowerShell: `(Get-Item path\to\file.log).LastWriteTime = Get-Date`)
+   and re-add it. Confirm it's now skipped instantly (a new "already
+   imported" recent-list entry, no progress bar, no
+   `add_records: stored 0/N` lines in logscan.log for it) instead of a
+   full re-parse.
+5. Manually: append a new line to a previously-imported file (a real
+   content change) and re-add it. Confirm it's still fully re-ingested
+   as before -- this fix only changes the mtime-only-drift case, nothing
+   about genuinely modified files.
+
+## v4.9.64 -- US-49 (new): Zeek/Bro conn.log support -- every line was falling through as "unrecognized" (2026-08-23)
+
+Gal: "again there is a log format that we parse as unknown to all of its
+log lines" -> (asked which file) "the file is huge conn.log" -> (asked
+what it looked like) "it seems like access rules logs".
+
+**Investigation.** `conn.log` is Zeek/Bro's connection log -- one line
+per observed network connection (source/dest IP, ports, protocol,
+duration, bytes, TCP handshake/teardown state). This exact follow-up was
+predicted back in US-27's own writeup (the Modbus/SCADA log fix,
+2026-08-18), which explicitly scoped itself NARROW to modbus.log only and
+flagged conn.log/dns.log/http.log as "out of scope here and would need
+their own future US if/when Gal has real samples of them." Gal now had
+real samples -- pasted directly in chat (~150 real lines across two
+messages, not a file upload, since the real source file is "huge"),
+covering 4 distinct real `conn_state` values (SF, S0, REJ, SH).
+
+**Root cause.** The existing `zeek_modbus_data_row` pattern (US-27)
+requires EXACTLY 8 tab-separated fields ending the line. Every real
+`conn.log` data row has 20 tab-separated fields (a documented, older
+Zeek/Bro conn.log schema, consistent with the real epoch timestamps seen
+-- March 2012, predating a later schema change that added a separate
+`local_resp` column) -- so the pattern's 8th field could never reach
+end-of-line, and every real connection row fell straight through to
+`format="unrecognized"`/`severity=UNKNOWN`, matching Gal's report
+exactly ("unknown to all of its log lines").
+
+**Fix.** Added a new `zeek_conn_data_row` pattern (`_vendored_parsers.py`)
+matching conn.log's real 20-field layout: `ts uid id.orig_h id.orig_p
+id.resp_h id.resp_p proto service duration orig_bytes resp_bytes
+conn_state local_orig missed_bytes history orig_pkts orig_ip_bytes
+resp_pkts resp_ip_bytes tunnel_parents`. Any `#`-prefixed Zeek header/
+footer lines (if present in Gal's real full file) are already handled --
+the existing `zeek_modbus_meta_line` pattern only checks the directive
+keyword, not the `#path` value, so it works for conn.log's header exactly
+as it already did for modbus.log's.
+
+Like modbus.log's data rows, a conn.log row has no free-text message
+field at all -- `normalizer.py` rebuilds one clean, readable message from
+the real captured fields instead of showing the raw tab-separated line
+(same "jumbled tabs in the Message column" problem the modbus.log fix
+disclosed). Severity comes from `conn_state`, Zeek's own documented,
+mechanically-extractable enum for how a connection's handshake/teardown
+went: `SF` (normal) -> INFO, `REJ`/`S0`/`SH`/`SHR` (rejected / no reply /
+incomplete handshake) -> WARN, `RSTO`/`RSTR`/`RSTOS0`/`RSTRH` (TCP reset)
+-> WARN. Only SF/REJ/S0/SH are actually evidenced in Gal's real pasted
+data; the rest of the mapping is Zeek's own long-documented semantics,
+not yet evidenced -- same "real, documented, not-yet-evidenced" caveat
+already carried by earlier fixes in this project (fortinet_kv_log's
+EMERGENCY alias, web_access_log_ncsa's 5xx branch). `S1`/`S2`/`S3`/`OTH`
+are genuinely ambiguous (a connection can be legitimately still-open, not
+clearly good or bad) and are deliberately left UNKNOWN rather than
+guessed at.
+
+No normalizer.py timestamp changes were needed -- conn.log's `ts` is the
+same float-Unix-epoch shape (`1331901000.000000`) the modbus.log fix
+already added a fallback for.
+
+**Test evidence.** 12 new tests in `tests/test_zeek_conn_log_format.py`,
+built from Gal's real pasted lines verbatim: every row recognized (not
+unrecognized), correct timestamps, a readable non-tab message, correct
+severity for all 4 real evidenced `conn_state` values (SF/S0/REJ/SH), a
+defensive malformed-short-row check, and a collision guard confirming a
+real 8-field modbus.log row still correctly matches `zeek_modbus_data_row`
+and not this new 20-field pattern. Also spot-checked against all ~150
+real lines Gal pasted directly (not just the test fixture subset): 100%
+recognized, 0 unrecognized, no crash.
+
+**Full suite:** 707 tests total, up from 695 in v4.9.63 (12 new).
+Version bumped to 4.9.64 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_zeek_conn_log_format.py -v` --
+   confirm all 12 new tests pass.
+2. Run `python -m pytest tests/test_zeek_modbus_log_format.py -v` --
+   confirm all existing Modbus tests still pass unchanged (the new
+   pattern must not collide with it).
+3. Run `python -m pytest tests/ -v` -- confirm all 707 tests pass (up
+   from 695 in v4.9.63), no regressions.
+4. Manually: add your real `conn.log` file via Add Logs. Confirm records
+   now show a real format (not "unrecognized") and a readable Message
+   column (protocol, service, source/dest IP:port, state, duration,
+   bytes, packet counts) instead of raw tab-separated text.
+5. Manually: filter by Severity in Log Explorer. Confirm rows with
+   `state=SF` show INFO, rows with `state=REJ`/`S0`/`SH` show WARN, and
+   only genuinely ambiguous states (if any appear in your real file --
+   S1/S2/S3/OTH) still show UNKNOWN.
+
+## v4.9.65 -- US-49 follow-up: conn.log's icmp+OTH rows still showing UNKNOWN, plus real RSTO evidence (2026-08-23)
+
+Gal, after testing v4.9.64 against his real, complete `conn.log.zip`
+(547MB) and pasting a screenshot: "It seems that the fix is not
+complete." His Log Explorer screenshot showed hundreds of rows still at
+`severity=UNKNOWN`, every single one visible being `proto=icmp` with
+`conn_state=OTH`.
+
+**Investigation.** v4.9.64's severity mapping deliberately left `OTH`
+(along with `S1`/`S2`/`S3`) as genuinely ambiguous and UNKNOWN, following
+this project's "don't guess from ambiguous data" convention -- correct
+for TCP, where `OTH` really does mean Zeek only saw mid-stream traffic
+and missed the connection's real start. But ICMP is a different case:
+ICMP has no SYN/FIN/RST handshake flags at all, and Zeek's `conn_state`
+is fundamentally a description of those flags. That means for
+`proto=icmp`, `conn_state` can ONLY ever be `"OTH"` -- it is not a sign
+that Zeek missed anything, it is the unconditional, 100%-mechanical
+value every real ICMP row gets. This makes icmp+OTH "safely inferable
+from the format alone," the same bar this project already applies
+elsewhere (e.g. `zeek_modbus_data_row`'s `exception="-"` -> INFO), unlike
+TCP's genuinely-ambiguous OTH.
+
+**Fix.** Added a `conn_state=="OTH" and proto=="icmp"` -> INFO branch in
+`normalizer.py`, placed before the existing catch-all `S1`/`S2`/`S3`/
+`OTH` branch so icmp+OTH is matched first. TCP's `OTH` (and any other
+protocol's) is untouched and still stays honestly UNKNOWN.
+
+**Real-data confirmation and new evidence.** Gal then pasted a third
+batch of ~100 real raw conn.log rows (no accompanying text). This batch:
+- Independently confirmed the icmp+OTH root cause with real raw tab-
+  separated rows (not just a rendered screenshot) -- e.g. real rows with
+  `proto=icmp`, `conn_state=OTH`, and `orig_p`/`resp_p` of 135/136 (real
+  ICMPv6 Neighbor Discovery message types, not arbitrary numbers).
+- Provided the first real evidence for `RSTO` (a real TCP reset), e.g.
+  `192.168.202.83:33352 -> 192.168.206.44:111 state=RSTO ... history=ShAR`
+  -- previously `RSTO`/`RSTR`/`RSTOS0`/`RSTRH` were only "documented, not
+  yet evidenced" in Gal's real data.
+- Also showed real `S0` on UDP traffic (NTP and NetBIOS) -- already
+  correctly handled by the existing proto-agnostic `S0` rule, so no code
+  change was needed there, just confirming evidence.
+
+**Test evidence.** `tests/test_zeek_conn_log_format.py` updated: the
+previously-reconstructed `_ICMP_OTH_ROW` fixture (built to match a
+rendered screenshot, since the raw row wasn't available at the time) was
+replaced with a verbatim real row from this third batch. Two new tests
+added: `test_icmp_oth_conn_state_gets_severity_info` (now backed by real
+data, not a reconstruction) and `test_rsto_conn_state_gets_severity_warn`
+(new, using the real RSTO row). `test_tcp_oth_conn_state_stays_unknown`
+(synthetic, not from Gal's real data) confirms the icmp-scoped fallback
+doesn't leak to TCP's OTH.
+
+**Full suite:** 710 tests total, up from 707 in v4.9.64 (net +3: 2 new
+assertions plus the RSTO test; the reconstructed ICMP row was replaced
+in place, not added alongside).
+Version bumped to 4.9.65 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_zeek_conn_log_format.py -v` --
+   confirm all 15 tests pass, including
+   `test_icmp_oth_conn_state_gets_severity_info` and
+   `test_rsto_conn_state_gets_severity_warn`.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set,
+   this project's test-sandbox convention for the GUI tests) -- confirm
+   all 710 tests pass, no regressions.
+3. Manually: re-add your real `conn.log` file via Add Logs. Confirm the
+   `icmp` rows that previously showed `severity=UNKNOWN` now show INFO.
+4. Manually: filter by Severity = UNKNOWN in Log Explorer. Confirm the
+   icmp rows are gone from that filter; only genuinely ambiguous rows (if
+   any -- TCP `OTH`, or `S1`/`S2`/`S3`) remain, if your real file has any.
+5. Manually: filter by Severity = WARN. Confirm rows with `state=RSTO`
+   (TCP reset) now appear correctly classified as WARN.
+
+## v4.9.66 -- Alert Center: Acknowledge/Resolve/Manage Rules buttons missing entirely (2026-08-24)
+
+Gal, from two real screenshots: "missing acknowledge and resolve buttons
+and manage rules button." Every active row showed only its red
+"TRIGGERED" badge and description text -- no Acknowledge/Resolve
+buttons at all -- and the header had no "Manage Rules…" button either,
+even though `alerts_view.py` unconditionally creates all three, and
+existing tests already confirmed they exist as real objects with the
+right text.
+
+**Diagnosis.** Three follow-up answers from Gal pinned this down
+precisely: (1) resizing the window made the buttons appear, (2) his
+Windows display scaling is a plain 100% (ruling out a DPI-scaling
+theory), (3) clicking in the blank space where a button should be did
+nothing at all (ruling out "the button is there but just invisibly
+styled"). Root cause: `AlertsView` is built standalone -- fully
+constructed, including every row for today's active alerts -- and only
+afterward inserted into `MainWindow`'s already-visible `QStackedWidget`
+(see `main_window.py`'s `_swap_in_real_views()`). Qt only *schedules* a
+freshly-built widget's internal layout/geometry pass in that state; it
+doesn't run it immediately, and nothing in this view's construction
+forced it to run early. The header's `manage_rules_button` was
+literally left sitting at Qt's raw top-level-widget default geometry,
+`QRect(0, 0, 640, 480)` -- proven directly by a before/after comparison
+of this exact scenario -- rather than its real, small button-sized
+geometry, which is indistinguishable from "not there" on screen. A
+manual window resize forces that same deferred pass to run, which is
+exactly why it "fixed" things for Gal.
+
+**Fix.** Two calls added to `alerts_view.py`, both forcing Qt's
+deferred layout pass to run synchronously instead of depending on a
+later event: `self.layout().activate()` at the end of `__init__` (fixes
+the header row, including `manage_rules_button`), and
+`self.alerts_list.doItemsLayout()` / `self.history_list.doItemsLayout()`
+at the end of `_render_lists()` and `_render_placeholder()` (fixes each
+row's Acknowledge/Resolve buttons). Nothing about *when* or *how often*
+this view rebuilds changed -- only that its layout is finalized
+immediately at each rebuild, rather than left to chance.
+
+**Test evidence.** Verified the exact mechanism directly: constructing
+`AlertsView()` with the fix reverted showed `manage_rules_button` at
+`QRect(0, 0, 640, 480)`; with the fix applied, it showed a real,
+sensible `QRect(506, 56, 110, 22)`. Two new tests added to
+`tests/test_alerts_view.py`, both deliberately constructing the view
+WITHOUT ever calling `show()`/`resize()` (matching the exact
+"constructed but not yet parented/shown" state real `MainWindow`
+construction leaves it in): `test_manage_rules_button_is_actually_laid_out_without_ever_being_shown`
+(fails without the fix -- confirmed by reverting `alerts_view.py` and
+re-running it, which reproduces the `640x480` default) and
+`test_active_row_buttons_are_actually_laid_out_without_ever_being_shown`.
+
+**Full suite:** 712 tests total, up from 710 in v4.9.65 (2 new).
+Version bumped to 4.9.66 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_alerts_view.py -v` -- confirm all 23
+   tests pass, including the 2 new layout-regression tests.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set)
+   -- confirm all 712 tests pass, no regressions.
+3. Manually: launch the app fresh (don't resize the window at all) and
+   navigate straight to Alert Center. Confirm every active alert row
+   shows both an "Acknowledge" and a "Resolve" button, and the header
+   shows a "Manage Rules…" button -- all without needing to resize the
+   window first.
+4. Manually: click "Manage Rules…" -- confirm the rules dialog opens.
+5. Manually: click "Acknowledge" on a Triggered alert -- confirm it
+   moves to Acknowledged (its Acknowledge button disappears, Resolve
+   stays), then click "Resolve" -- confirm it moves to the History tab.
+
+## v4.9.67 -- Ingest speed: WAL never checkpointed during streaming, so it grew to 1.4GB+ over a multi-hour import (2026-08-24)
+
+Gal, with a real `logscan.log` covering one continuous ~3-hour streamed
+ingest: "we must somehow improve the ingest speed and duration." The
+pasted log showed `add_records: stored 20000/20000 records` chunks
+that started around 15-20s each and got steadily slower as the ingest
+went on, eventually hitting repeated 30-50s stalls and one 162.180s
+outlier -- and by the time a checkpoint finally ran, the WAL file had
+grown to 1432.8MB. A second, more complete `logscan.log` Gal uploaded
+mid-report confirmed the same pattern directly: 285 "WAL checkpoint"
+log lines but 47 "checkpoint busy" retries and no other errors or
+exceptions anywhere in the file -- this was a WAL-growth problem, not
+a crash or a parsing problem.
+
+**Diagnosis.** `SearchService.add_records()` only ever triggered a WAL
+checkpoint when a single call inserted at least `_WAL_CHECKPOINT_THRESHOLD`
+(50,000) records. That threshold made sense for a single large,
+one-shot insert -- but US-40's streaming ingest path
+(`ingest_pipeline._CHUNK_SIZE = 20_000`) never calls `add_records()`
+with more than 20,000 records at once: `IngestWorker._run_streaming()`
+opens ONE `SearchService`/connection for a file's entire import and
+feeds it fixed 20,000-record chunks, one call per chunk, for as long
+as the file takes to stream. Since every single call was always below
+the 50,000 threshold, the checkpoint check never fired even once
+during a real streamed ingest, no matter how large the file or how
+long the import ran -- the WAL simply accumulated every chunk's writes
+for the whole session, which is exactly the unbounded 1.4GB+ growth
+Gal's log showed, and larger files necessarily take longer to grow
+that WAL, which explains why the per-chunk commit times kept getting
+worse the longer the ingest ran (SQLite has to search a bigger and
+bigger WAL on every write). A second, independent finding while
+investigating: `PRAGMA journal_mode=WAL` does NOT change SQLite's
+`synchronous` pragma, which defaults to `FULL` -- every one of those
+20,000-record chunk commits was also paying a full fsync, on top of
+the WAL-growth problem.
+
+**Fix.** Two changes, both in the storage layer, neither touching the
+streaming/chunking logic itself:
+
+1. `search_service.py`: `SearchService` now tracks
+   `self._records_since_checkpoint`, a running total across every
+   `add_records()` call made on that connection (not just the current
+   call), initialized to 0 in `__init__`. The checkpoint check now
+   compares this running total against `_WAL_CHECKPOINT_THRESHOLD`
+   and resets it to 0 whenever a checkpoint runs. For a real streamed
+   file this means a checkpoint now runs roughly every 3rd chunk
+   (~60,000 records) -- keeping the WAL bounded for the whole import
+   instead of only ever checkpointing once, at the very end. A
+   single large one-shot `add_records()` call (non-streaming callers)
+   is unaffected: the counter starts at 0, so it still checkpoints on
+   the very first call exactly as before.
+2. `_vendored_storage/schema.py`: added `PRAGMA synchronous=NORMAL`
+   immediately after `PRAGMA journal_mode=WAL` in `connect()`, applied
+   uniformly to every connection (search, store, alerts, detection).
+   This is SQLite's own officially-recommended pairing for WAL mode:
+   WAL mode alone already guarantees the database file can't be
+   corrupted by an application crash, because a committed transaction
+   is safely durable in the WAL either way -- `NORMAL` only gives up
+   an fsync on every individual commit (syncing instead at
+   checkpoints), narrowing the remaining risk to a true OS-level power
+   loss in the instant between a commit and the next checkpoint. That
+   is not a failure mode this project's users have ever actually hit
+   (every "data at risk" bug report so far has been a "database is
+   locked" contention issue, never a corruption report).
+
+**Test evidence.** New test
+`test_repeated_small_streaming_chunks_eventually_trigger_a_wal_checkpoint`
+added to `tests/test_search_service.py`: feeds three separate
+20,000-record chunks into the same `SearchService` (mirroring real
+streaming), traces every SQL statement executed, and asserts no
+checkpoint runs after chunk 1 or chunk 2 but one does run after chunk
+3 (crossing the 60,000-record cumulative total), then confirms the
+running total resets afterward (a small follow-up insert triggers no
+further checkpoint). Verified this test genuinely catches the old bug:
+temporarily reverted just the cumulative-tracking hunk back to the old
+per-call-only check (via a scripted, targeted string replace on a
+backup copy, not `git stash`, to avoid disturbing anything else) and
+confirmed the new test fails against that old logic, then restored the
+fix and verified the restore was byte-identical via `diff`. All 3
+existing `test_search_service.py` checkpoint tests
+(`test_large_insert_triggers_a_wal_checkpoint`,
+`test_small_insert_does_not_trigger_a_wal_checkpoint`,
+`test_wal_checkpoint_failure_does_not_fail_add_records`) still pass
+unchanged, since they all exercise single large one-shot calls.
+
+**Real-scale load test.** Also ran the existing US-18 load-test harness
+(`run_load_test.py`, which drives the exact production
+`ingest_file(..., on_chunk=..., chunk_size=20_000)` -> `add_records()`
+code path, not a synthetic shortcut) against a freshly generated
+150MB / 1,366,274-record synthetic log file, sampling the live WAL
+file's size every 15-20 seconds throughout the run:
+
+- **Throughput:** 1,366,274 records stored in 280.0s -- 4,880
+  records/sec.
+- **WAL size over the run:** fluctuated between roughly 2.9MB and
+  86MB throughout (sampled: 76.5 -> 70.5 -> 56.0 -> 73.3 -> 80.0 -> 2.9
+  -> 86.0 -> 43.4 MB) -- rising and then dropping back down repeatedly,
+  which is the checkpoint fix visibly doing its job. In Gal's original,
+  unfixed report the WAL grew straight to 1432.8MB with no relief for
+  over 3 hours; here it never got past ~86MB at any point across the
+  whole 150MB import.
+- **Per-chunk commit times:** median 2.861s, slowest 7.376s -- no
+  escalating pattern and no outliers anywhere near the 30-162s stalls
+  in Gal's original report.
+- Search and detection against the resulting 1,366,274-record,
+  938.4MB database stayed fast throughout (e.g. an unfiltered Explorer
+  search in 0.036s, a severity filter in 1.8s, detection's cached path
+  49x faster than its first real fetch) -- confirming the fix doesn't
+  trade ingest speed for query speed.
+
+**Honest caveat, as always with this project's load tests:** this
+sandbox's disk and CPU are almost certainly faster than Gal's real
+Windows machine, so these are directional numbers showing the fix
+works as designed (WAL bounded, no escalating stalls), not a promise
+of exactly "4,880 records/sec" or "280 seconds" on Gal's own hardware.
+The fix should meaningfully help regardless of the exact numbers,
+because it addresses the actual mechanism (unbounded WAL growth) that
+was causing the escalation Gal saw, not just a constant-factor speedup.
+
+**Full suite:** 713 tests total, up from 712 in v4.9.66 (1 new).
+Version bumped to 4.9.67 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_search_service.py -v` -- confirm
+   all tests pass, including the new
+   `test_repeated_small_streaming_chunks_eventually_trigger_a_wal_checkpoint`.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen`
+   set) -- confirm all 713 tests pass, no regressions.
+3. Manually: import a large log file (ideally 100MB+, or several
+   smaller files back to back) and watch the `.db-wal` file next to
+   your database file in a file explorer or with `dir`/`ls` while the
+   import runs. Confirm it grows for a while and then visibly shrinks
+   back down partway through the import, instead of growing
+   continuously for the entire import.
+4. Manually: time a large import end-to-end (note the start/finish
+   timestamps in the app or in `logscan.log`) and compare against a
+   previous import of a similarly-sized file on the same machine, if
+   you have one to compare against. Confirm per-chunk log lines
+   (`add_records: stored 20000/20000 records in X.XXXs`) stay roughly
+   flat/consistent through the whole import rather than climbing.
+5. Manually: after the import finishes, confirm the app is still fully
+   responsive (Log Explorer, Issues, Alert Center all still open and
+   search normally) -- confirming the `synchronous=NORMAL` change
+   hasn't introduced any new lag or lock contention.
+
+## v4.9.68 -- Ingest speed part 2: wasted per-line file reads, WAL-checkpoint contention on every search, and a full-table-scan search bug -- all found live against Gal's real 2.72GB conn.log import (2026-08-24)
+
+Gal, after v4.9.67 shipped: "still looking slow", then "you can continue
+with your research and fix. Take your time and do thorough work and
+research. Challenge your assumptions and recheck your chosen solution." He
+kept a real, live ~2.72GB Zeek `conn.log` import running the entire time
+and fed me a continuous stream of real `logscan.log` excerpts throughout --
+every fix below is root-caused directly against that live evidence, not
+guessed, and every one was independently benchmarked before being shipped.
+
+This release fixes three separate, real bottlenecks discovered while
+investigating why ingest (and Log Explorer search) was still slow even
+after v4.9.67's WAL-checkpoint fix:
+
+**1. Wasted per-line `f.tell()` calls while reading the file.** Gal's log
+showed each 20,000-record chunk's `add_records()` DB insert taking only
+~15% of the wall-clock gap between consecutive "stored 20000/20000" log
+lines -- the other ~85% happens in the reading/parsing stage, before
+`add_records()` is ever called. Root cause, in
+`watcher.py`'s `_readlines_available()`: `pos = f.tell()` was called before
+EVERY single `readline()`, but `pos` is only ever used by the one
+`f.seek(pos)` line below it -- which is unreachable whenever
+`flush_partial_line=True`. `ingest_once()` (used by every "Add Logs"
+import, including US-40's one-shot streaming path) always passes
+`flush_partial_line=True`, so for that entire code path every tell() call
+was computed and silently discarded, never used. `TextIOWrapper.tell()`
+has to reconstruct decoder state rather than return a cached counter -- a
+direct benchmark (200,000 plain lines) showed the tell()-every-line
+pattern running ~8x slower than a plain readline() loop with no tell() at
+all (0.729s vs 0.089s in-sandbox), and `_drain()` calls `state.handle.tell()`
+a SECOND time per line on top of this (for byte_offset), so real streamed
+ingests were paying this cost twice over. Fixed by skipping the
+now-provably-dead call whenever `flush_partial_line=True`; live
+tailing/`poll()` (which genuinely needs `pos` for the real seek-back) is
+completely unchanged.
+
+**2. WAL-checkpoint contention on every single search/context_lines/etc.
+call.** Gal's log showed repeated "WAL checkpoint busy on attempt N/10 --
+retrying" storms landing exactly when a search or context_lines lookup ran
+concurrently with the ongoing ingest. Root cause: `search_worker.py`,
+`context_lines_worker.py`, `distinct_sources_worker.py`, and
+`ranked_issues_worker.py` each open a brand-new `SearchService` (hence a
+brand-new SQLite connection) for every single UI-triggered read, and
+`schema.connect()` has, since v4.9.4, proactively checkpointed the WAL on
+every new connection whenever it's already over 10MB on disk --a real,
+correct safety net for the ORIGINAL v4.9.4 scenario (a WAL left bloated
+from a PRIOR session, caught at the next app launch). During an ACTIVE
+ingest, though, the WAL sits in the 20-90MB range essentially continuously
+(v4.9.67's own fix keeps it bounded there, not at 0), so nearly every
+read-only worker connection was ALSO re-running this checkpoint --
+checking something that isn't its job (add_records()'s own post-insert
+checkpoint already keeps the WAL bounded during an active ingest) and
+occasionally landing at the exact same moment as that checkpoint, forcing
+both to retry against each other. Confirmed directly against Gal's own
+logscan.log: every "connect: startup" checkpoint in the calm windows
+returned `checkpointed 0/0 pages` (free -- SQLite's own default
+auto-checkpoint had already done the real work), while the only expensive
+ones (several retries, over a second of wall-clock) coincided exactly with
+add_records()'s own concurrent checkpoint. Fixed with a new
+`check_wal_bloat` parameter threaded through `SearchService` -> `LogStore`
+-> `schema.connect()` (default `True`, unchanged everywhere else): the four
+pure-read, opened-and-closed-every-UI-action workers above now pass
+`check_wal_bloat=False`. The app's real startup connection
+(`MainWindow`'s own `SearchService`) and the long-lived ingest connections
+(`ingest_worker.py`, `store_worker.py`) are deliberately left unchanged
+(`True`) -- those are exactly the cases v4.9.4 was designed for.
+
+**3. Log Explorer's own default search doing a full table scan on every
+call.** The biggest single find. Gal's default-view query,
+`severity:n/a or severity:unknown`, logged `search: 603/617 matches in
+13.914s` and full render cycles of 25.696s/28.206s/30.270s as his real
+database grew past a million rows -- and crucially, a LATER search that
+matched far fewer rows (`2000/2215 matches`) still took 23.107s, ruling out
+"broad match count" as the driver and pointing at total table size
+instead. Investigated directly with `EXPLAIN QUERY PLAN` against a
+synthetic 1.5M-row database shaped like Gal's real one (conn.log rows
+correctly recognized as `zeek_conn_data_row`, all severity=UNKNOWN, same
+as his live data): the existing `COUNT(*) OVER()` query (v4.9.3) showed
+`SCAN lr` -- a full table scan, because `severity:N/A` compiles to
+`EXISTS(SELECT 1 FROM json_each(lr.tags) WHERE ... = 'reference_file')`,
+which isn't index-eligible, so ORing it with the indexed `severity =
+'UNKNOWN'` check defeats SQLite's ability to use
+`idx_log_records_severity` at all -- PLUS `USE TEMP B-TREE FOR ORDER BY`,
+since a window function forces SQLite to fully materialize and sort the
+ENTIRE matched set before `ORDER BY`/`LIMIT` can trim it down. Measured at
+7.141s against the synthetic 1.5M-row table (1.35M matching). Fixed by
+splitting any query whose AST contains NO free-text (`Text`) node -- i.e.
+every clause is a plain Field/FieldIn column comparison, exactly
+`severity`/`source`/`format`/`logger`/`since`/`until` combinations, no FTS
+-- into two independent queries: a cheap `SELECT COUNT(*)` plus a plain
+`SELECT * ... ORDER BY ... LIMIT` with no window function. Verified this
+doesn't just look faster but is *structurally* different even against the
+exact real `severity:N/A OR severity:unknown` clause (still `SCAN lr` for
+COUNT(*), since the OR still isn't index-eligible -- but COUNT(*) alone,
+with no sort/window-function, is cheap even under a full scan: 0.592s) --
+and the plain `SELECT...LIMIT` query lets SQLite walk
+`idx_log_records_ingested_at` in the required DESC order and stop as soon
+as it collects `limit` matching rows, rather than needing to enumerate the
+whole matched set first: 0.009s. **Total: 0.601s, vs. 7.141s for the same
+exact query -- a ~12x speedup, with an identical `true_total` in every case
+tested.** This can't safely apply to every search, though: a query WITH
+free text (`Text` node anywhere in the AST) still uses the original
+`COUNT(*) OVER()` single-query path, unchanged -- splitting it would
+reintroduce the exact double-FTS5-MATCH-evaluation cost v4.9.3 was written
+to eliminate.
+
+**Test evidence.** New tests: `tests/test_watcher_tell_perf.py` (3 tests,
+confirming zero tell() calls with `flush_partial_line=True` and unchanged
+behavior with `False`), `tests/test_check_wal_bloat_threading.py` (4
+tests, confirming the new parameter threads correctly end-to-end and that
+all four intended worker call sites actually pass `check_wal_bloat=False`),
+2 new tests in `tests/test_startup_wal_checkpoint.py` (the
+`check_wal_bloat=False`/`True` pair against a real bloated WAL), and 6 new
+tests in `tests/test_search_service.py` (confirming the cheap two-query
+path is used for Field-only queries and NOT for free-text/mixed queries,
+an `_ast_contains_text()` unit test across nesting depths, and an
+end-to-end reproduction of Gal's exact `severity:n/a or severity:unknown`
+query against a realistic record mix, matching totals exactly).
+
+**Full suite: 727 tests total, up from 713 in v4.9.67 (14 new).** Version
+bumped to 4.9.68 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_watcher_tell_perf.py tests/test_check_wal_bloat_threading.py tests/test_startup_wal_checkpoint.py tests/test_search_service.py -v` -- confirm all pass, including every new test named above.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set)
+   -- confirm all 727 tests pass, no regressions.
+3. Manually: import a large log file while actively using the app (search,
+   navigate between views, click alerts) the whole time it's importing --
+   confirm chunk-to-chunk `add_records: stored 20000/20000` timings stay
+   roughly flat rather than climbing, and confirm the `.db-wal` file next
+   to your database keeps cycling (grows, then visibly shrinks) rather
+   than growing continuously.
+4. Manually: with a large database already imported (a million+ rows
+   ideally), open Log Explorer with no filters selected (or search
+   `severity:n/a or severity:unknown` if that's still relevant to your
+   data) -- confirm the search returns in well under a second, not
+   10-30+ seconds.
+5. Manually: run a free-text search (any plain word, e.g. a word you know
+   appears in your logs) against the same large database -- confirm it
+   still returns correct, complete results (this path is intentionally
+   unchanged from v4.9.3, just re-verified here).
+
+## v4.9.69 -- Ingest speed part 3: Zeek/HPC timestamps paid an 11-strptime-failure tax on every line, proven live via py-spy against Gal's actual running process (2026-08-24)
+
+Gal, after v4.9.68 shipped: confirmed real improvements from his own logs
+(search cycle 7.5s -> 0.217s, `context_lines` 8.235s -> 0.005s in direct
+comparisons), but then reported the SAME search operation oscillating
+between very fast (0.194s-0.276s) and slow (3.9s-4.5s) for identical code
+and similar match counts -- ruling out a remaining query-plan problem
+(that was already fixed in v4.9.68) and pointing at something deeper. He
+then explicitly offered: "you can profile my env. just tell me which tool
+you need or take control." Given `py-spy` (a sampling profiler that
+attaches to an already-running process, no restart needed), I asked him to
+run `py-spy dump --pid <PID>` a few times while using the app and paste
+the output back -- he did, three times, and the dumps are the direct
+evidence this fix is built on.
+
+**Root cause.** Two of Gal's three `py-spy` dumps, taken minutes apart,
+both caught the ingest thread `(active+gil)` -- meaning it was the thread
+actually holding Python's Global Interpreter Lock at that exact instant,
+which is what blocks every other thread (including the search/UI threads)
+from running any Python bytecode of their own -- deep inside the same
+call stack both times:
+```
+_strptime_datetime_datetime (_strptime.py:815)
+_parse_timestamp (normalizer.py:136)
+normalize (normalizer.py:475)
+```
+`_parse_timestamp()` (`normalizer.py`) tries 11 named `strptime()` formats
+in sequence, each wrapped in its own `try/except ValueError`, before
+falling back to two regex-based epoch parsers at the very bottom of the
+function for formats with no separator characters at all (a bare Unix
+epoch, or an epoch with a fractional-seconds suffix). Zeek's
+`zeek_conn_data_row` format -- the format Gal's entire live 2.72GB
+`conn.log` import is made of -- uses exactly that epoch-with-fraction
+shape (e.g. `"1445499126.906705"`), and `hpc_cluster_numbered_event` uses
+the bare-epoch shape. Neither shape could ever match any of the 11 named
+formats (every one of them requires at least one `-`, `/`, `:`, `T`,
+comma, or space -- see the reasoning documented directly in
+`_parse_timestamp()`'s own comment), so for EVERY line of Zeek or HPC
+data, all 11 `strptime()` calls were guaranteed to fail, raising and
+catching a `ValueError` each time, before the correct epoch fallback path
+ever ran.
+
+Benchmarked directly (`/tmp/bench_ts.py`, 200,000 calls on a real
+`conn.log` timestamp, `"1445499126.906705"`): the old fail-all-11-first
+order took **27.590s**; checking the epoch shapes first took **0.285s** --
+**a ~97x reduction in CPU time per timestamp.** That CPU time was spent
+holding the GIL doing exception-driven control flow -- exactly the
+mechanism that starves the search/UI threads of GIL time during an active
+ingest, and a direct, concrete explanation for the "same search, sometimes
+0.2s sometimes 4.5s" oscillation Gal reported. It also explains why the
+effect looked as bad as it did: Gal's build runs under his IDE's debugger
+(`debugpy`, visible in the running process's own command line in his
+`py-spy` output), and `debugpy`'s exception-monitoring hooks
+(`_pydevd_sys_monitoring.py`, visible in his second dump's stack) add
+their own per-raised-exception overhead on top of each of the 11 failed
+`strptime()` calls -- a cost that wouldn't exist at all running outside a
+debugger, but does exist for every debug run.
+
+**Fix.** Reordered `_parse_timestamp()` (`normalizer.py`) to check the
+bare-epoch and epoch-with-fraction shapes FIRST, via cheap `str.isdigit()`
+and a single regex match, before the 11-format `strptime()` loop --
+instead of checking them last, after already failing all 11 strptime
+attempts. This is a pure reordering, not a behavior change: since none of
+the 11 named formats can ever match a pure-digit-plus-one-dot string
+anyway, checking the epoch shapes first changes nothing about which
+format wins for any input, only how fast the common case (Zeek/HPC data)
+gets there. Verified with an explicit correctness-parity check across
+all 11 named formats, both epoch shapes, and empty/`None`/garbage input:
+0 mismatches between the old ordering and the new one.
+
+**Test evidence.** New file `tests/test_parse_timestamp_epoch_fastpath.py`
+(21 tests): a parametrized correctness-parity sweep across every
+timestamp shape this module has ever supported (11 named formats + bare
+epoch + epoch-with-fraction + the NCSA timezone-offset format + empty/
+`None`/garbage), plus two tests that monkeypatch `datetime.strptime()` to
+raise if called at all and confirm the Zeek and HPC epoch shapes never
+reach it, plus one sanity-check test confirming a normal named-format
+timestamp still does call `strptime()` as before (proving the "never
+calls strptime" tests aren't vacuously passing).
+
+**Full suite: 748 tests total, up from 727 in v4.9.68 (21 new).** Version
+bumped to 4.9.69 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_parse_timestamp_epoch_fastpath.py -v`
+   -- confirm all 21 pass, including the two "never calls strptime" tests
+   and their sanity-check counterpart.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set)
+   -- confirm all 748 tests pass, no regressions.
+3. Manually: import a large Zeek `conn.log` (or any file whose timestamps
+   are Unix epoch, with or without a fractional-seconds suffix) while
+   actively using the app -- confirm the imported records' timestamps
+   still display correctly (this is a reordering, not a new parsing
+   rule -- every epoch timestamp should look exactly as it did before).
+4. Manually: import a large Zeek `conn.log` while running a search
+   repeatedly against the growing database -- confirm the same search no
+   longer oscillates between very fast and multi-second results for
+   unchanged data; if `py-spy` is available, `py-spy dump --pid <PID>`
+   taken mid-import should no longer show the ingest thread
+   `(active+gil)` inside `_parse_timestamp`'s `strptime` loop.
+5. Manually: import a file using one of the 11 named non-epoch timestamp
+   formats (e.g. a plain ISO-style log) -- confirm timestamps still parse
+   correctly, unchanged from before this fix.
+
+## v4.9.70 -- Ingest speed part 4: the same WAL-checkpoint contention v4.9.68 fixed for 4 workers was still happening for 4 more, caught live while investigating a fresh py-spy dump (2026-08-24)
+
+While confirming v4.9.69's fix with Gal (who kept sending fresh `py-spy`
+dumps and log excerpts as his 2.72GB Zeek `conn.log` import continued), he
+reported "still slow storing" alongside a log excerpt with `add_records`
+chunk times creeping back up (7-16s) after a clean post-v4.9.69 window
+(4-5.5s). Investigating this led to a direct hit in the SAME excerpt:
+
+```
+16:25:03  connect: startup WAL checkpoint starting (WAL was 69.2MB)
+16:25:06  add_records: post-insert: WAL checkpoint busy on attempt 1/10 -- retrying
+16:25:06  add_records: post-insert: WAL checkpoint busy on attempt 2/10 -- retrying
+16:25:07  add_records: post-insert: WAL checkpoint busy on attempt 3/10 -- retrying
+16:25:07  add_records: post-insert: WAL checkpoint busy on attempt 4/10 -- retrying
+16:25:08  add_records: post-insert: WAL checkpoint busy on attempt 5/10 -- retrying
+16:25:08  add_records: post-insert: WAL checkpoint busy on attempt 6/10 -- retrying
+16:25:09  connect: startup: WAL checkpoint succeeded on attempt 1/10 (checkpointed 0/0 pages)
+16:25:09  AlertActionWorker: acknowledge(1) completed (background thread)
+16:25:09  add_records: post-insert: WAL checkpoint succeeded on attempt 7/10 (checkpointed 0/0 pages)
+16:25:09  add_records: WAL checkpoint after large insert finished in 3.051s
+```
+
+The exact same mechanism v4.9.68 already diagnosed and fixed (see that
+section above) -- a "connect: startup WAL checkpoint" line from one
+connection landing at the same moment as `add_records()`'s own post-insert
+checkpoint, forcing both to retry against each other -- but this time from
+`AlertActionWorker` (the background thread behind Alert Center's
+Acknowledge/Resolve buttons), not one of the four workers v4.9.68 already
+covered. That checkpoint normally takes 0.003-0.024s; here it took
+**3.051s**, directly caused by this collision.
+
+**Root cause: v4.9.68's sweep of "ephemeral, opened-and-closed-every-UI-
+action" `SearchService` callers wasn't complete.** A full audit of every
+`SearchService(...)` call site in the codebase found three more with the
+identical shape, none touched by v4.9.68:
+- `alert_action_worker.py`: `AlertActionWorker.run()` (Acknowledge/Resolve
+  clicks) -- the one with direct log evidence above.
+- `alert_action_worker.py`: `AlertRuleActionWorker.run()` (add/update/
+  delete alert rule) -- same file, same class of action, same shape.
+- `dashboard_rebuild_worker.py`: `DashboardRebuildWorker.run()` (opens a
+  fresh connection every time Overview Dashboard is shown/refreshed).
+- `alerts_evaluate_worker.py`: `AlertsEvaluateWorker.run()` (opens a fresh
+  connection every time Alert Center is shown/refreshed).
+
+One additional `SearchService(...)` call site, `startup_detection_worker.py`,
+was checked and deliberately left unchanged: `StartupDetectionWorker` runs
+exactly ONCE per app launch (`MainWindow._finish_lazy_construction()`), not
+repeatedly per UI action -- precisely the "catch a WAL left bloated from a
+prior session at the next real startup read" scenario `check_wal_bloat`'s
+default (`True`) exists for. A new test
+(`test_startup_detection_worker_still_defaults_to_check_wal_bloat_true`)
+guards against "fixing" this one by pattern-matching the others without
+checking whether it's actually ephemeral-per-action.
+
+**Fix.** Same `check_wal_bloat=False` parameter v4.9.68 introduced, now
+also passed at all four newly-found call sites.
+
+**Test evidence.** 5 new tests added to `tests/test_check_wal_bloat_threading.py`:
+one source-level guard per newly-fixed call site (4 tests, matching the
+existing "the four read-only workers" test's own pattern), plus the
+`startup_detection_worker` negative-case guard described above.
+
+**Full suite: 753 tests total, up from 748 in v4.9.69 (5 new).** Version
+bumped to 4.9.70 in `logscan_desktop_app/__init__.py`.
+
+A separate observation from this same investigation, NOT a bug: some of
+the still-elevated `add_records` chunk times (7-12s) and `search:` times
+(2-4s) in Gal's most recent logs are very likely explained by the database
+simply having grown much larger since v4.9.68's fix was benchmarked (match
+counts in his log grew from ~550 to ~1,680 in this window) -- the
+`severity:N/A OR severity:unknown` query's `COUNT(*)` still requires a full
+table scan (the non-indexable `json_each(tags)` branch, documented in
+v4.9.68 above, is unchanged), so its cost genuinely grows with total table
+size even though v4.9.68 made it far cheaper than the old
+`COUNT(*) OVER()` approach at any given size. This is a scaling
+characteristic to keep watching as the import continues, not something
+this release claims to have fixed.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_check_wal_bloat_threading.py -v` --
+   confirm all 9 tests pass, including the 5 new ones (4 confirming
+   `check_wal_bloat=False` at each newly-fixed call site, 1 confirming
+   `startup_detection_worker.py` deliberately still defaults to `True`).
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set)
+   -- confirm all 753 tests pass, no regressions.
+3. Manually: with a large import actively running, click Acknowledge or
+   Resolve on an alert in Alert Center -- confirm it completes quickly and
+   `add_records`'s own concurrent WAL checkpoint (visible in the log) does
+   NOT show a "busy -- retrying" storm at the same moment.
+4. Manually: with a large import actively running, navigate to Overview
+   Dashboard and Alert Center a few times in a row -- confirm this doesn't
+   produce "connect: startup WAL checkpoint" log lines landing at the same
+   moment as an `add_records` post-insert checkpoint.
+5. Manually: add/edit/delete an alert rule while a large import is
+   running -- confirm no lock-contention error, no UI freeze, no WAL
+   checkpoint collision in the log.
+
+## v4.9.131 -- US-84 part 3: bounded-staleness detection cache (2026-09-03)
+
+**Report.** Right after v4.9.130 shipped, Gal ran an unusually heavy stress session: a fresh, empty database, 13 large log files queued back to back, 600K+ records stored in ~10 minutes. He then sent a fresh `logscan.log` plus a real `py-spy dump --pid` and said **"its back..."** alongside a screenshot of Alert Center showing 134 alerts (one triggered 4,312 times) and climbing Issue/Dashboard counts.
+
+**Investigation.** The evidence ruled out a reentrancy regression: his own log showed the app had already restarted and picked up v4.9.130 at 21:26:45, and across the whole 10-minute session only 10 Dashboard rebuilds ever ran for 60 `add_records` chunks and 13 file completions -- always one at a time, never stacked (confirmed further by the py-spy dump showing no nested/stuck frames). What WAS back: Dashboard rebuild times climbing to 14-25s, and -- new information -- `AlertsEvaluateWorker.evaluate()` itself taking up to **52.9s in a single call**, worse than a Dashboard rebuild. Root-caused directly from `detection_service.py`'s own existing code comments plus two synthetic benchmarks (not guessed):
+
+- `bench_detection_query_scale.py` (new): confirms `records_for_detection()`'s own SQL query is NOT the problem -- it plateaus around ~5s once `DETECTION_MAX_RECORDS`=200,000 is hit, regardless of how large the total table grows past that (tested to 1.45M rows). Rules out a hidden index/query-plan scaling bug.
+- The real cost is redundant repetition: `DashboardRebuildWorker`/`AlertsEvaluateWorker`/`RankedIssuesWorker` each construct their own throwaway `DetectionService` per run, and the existing cross-thread cache (v4.8/US-50) only reused a result on an EXACT row-count match. During a genuinely continuous, back-to-back import, the row count moves by thousands of rows every few seconds -- by the time one worker's own detection pass finished (5-25s+), the count had already moved on, so the next call (a different worker, or even the SAME `AlertsEvaluateWorker`'s own `clustered_issues()` immediately followed by `active_alerts()`) missed the cache and re-paid the full `records_for_detection()` + `cluster_records()` + `rank_issues()`/`detect_spikes()` cost for what is, in substance, the same underlying data.
+
+**Fix.** The shared cross-thread cache (`detection_service.py`) now tolerates a BOUNDED amount of staleness instead of requiring an exact count match: reuse is allowed when the cached result is within `DETECTION_CACHE_COUNT_TOLERANCE` = 2,000 rows (1% of `DETECTION_MAX_RECORDS`) AND within `DETECTION_CACHE_MAX_AGE_SECONDS` = 3.0s of the live count/time. This is deliberately a bounded-staleness CACHING change, not a change to when or how often a rebuild/evaluate() is triggered -- the same distinction the original v4.8 cache comment already drew, and the reason the EARLIER signal-debouncing attempt's stale-data-and-crash regression doesn't apply here: every real call still runs and still returns a real, recent answer, just possibly a few thousand rows and a couple of seconds behind the absolute latest insert -- already within the noise of `DETECTION_MAX_RECORDS`' own truncation. Each DetectionService instance's own opportunistic short-circuit stays an EXACT match on purpose (every `:memory:` test in this codebase relies on it, and there's no shared-cache path for `:memory:` at all) -- the tolerance lives entirely in the shared cross-thread cache check, which still covers the same-instance-two-calls-with-a-concurrent-insert-in-between case too, since that instance's own first fetch already wrote itself into the shared cache.
+
+**Benchmark.** New `bench_detection_cache_tolerance_fix.py`: three simulated worker threads (Dashboard/Issues/Alerts, each its own `DetectionService`) repeatedly calling `ranked_issues()`+`active_alerts()` against a real db_path while a fourth thread inserts ~2,000 rows/sec for 6 seconds -- **46 real `records_for_detection()` fetches with the old exact-match cache vs. 10 with the new bounded-staleness cache, a 78% reduction** in redundant full detection passes under sustained import pressure.
+
+**Tests.** `tests/test_detection_service.py`: 4 new tests (small drift within tolerance reuses the cache; drift beyond tolerance still forces a refetch; the cache still expires after `DETECTION_CACHE_MAX_AGE_SECONDS` even with zero count drift; the same-instance two-calls-in-one-cycle case reuses the shared cache too). Four pre-existing tests across `test_detection_service.py`, `test_alert_service.py`, `test_live_rebuild_workers.py`, and `test_startup_detection_worker.py` -- each written around a single-record count change against a real db_path -- now explicitly zero out `DETECTION_CACHE_COUNT_TOLERANCE` via monkeypatch so they keep exercising their original, still-real "any genuine change is picked up" guarantee without needing thousands of records to exceed a nonzero tolerance. Full suite: 1289 passed (one pre-existing, already-disclosed GC-timing-race flake in `test_explorer_filters.py`, first documented in v4.9.14, confirmed unrelated -- reran clean).
+
+**Still open, not addressed by this fix either:** `ranked_issues()`/`active_alerts()`'s own per-call clustering/ranking/spike-detection cost over up to 200,000 records is unchanged -- this fix only reduces how OFTEN that cost gets paid during a burst, not its size per call. If Dashboard/Alert rebuilds still feel slow after this under normal (non-stress-test) usage, that per-call cost itself is the next thing to look at.
+
+**Test steps:**
+1. `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_detection_service.py -v` -- all 20 tests pass (16 pre-existing + 4 new).
+2. `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_alert_service.py tests/test_live_rebuild_workers.py tests/test_startup_detection_worker.py -v` -- all pass, including the four updated tests.
+3. `python3 bench_detection_query_scale.py` -- confirms `records_for_detection()` plateaus once `DETECTION_MAX_RECORDS` is hit rather than growing with total table size.
+4. `python3 bench_detection_cache_tolerance_fix.py` -- confirms the real, measured reduction in redundant fetches (78% in this run) under simulated sustained-import pressure.
+5. `QT_QPA_PLATFORM=offscreen python -m pytest tests/ -q` -- full suite green (1289 passed; the one pre-existing GC-timing flake noted above is a known, timing-dependent, unrelated issue -- confirm by rerunning just that one test file, which is not always reproducible in isolation either).
+6. Manually: repeat Gal's own stress scenario (queue several large files back to back) and watch `logscan.log` -- `DashboardRebuildWorker`/`AlertsEvaluateWorker`/`RankedIssuesWorker`'s own "computed ... in %.3fs" lines should show noticeably fewer of them landing back-to-back within a couple of seconds of each other compared to before this fix, and `AlertsEvaluateWorker: computed evaluate()` should no longer regularly hit the 20-50s+ range seen in the report that prompted this fix.
+
+## v4.9.130 -- US-84 part 2: reentrant Dashboard/Issues/Explorer rebuild fix (2026-09-03)
+
+**Report.** v4.9.129 fixed `top_sources()`'s O(N) scaling, but the same evidence trail (see v4.9.129 below) had already turned up a bigger, separate issue: two more py-spy dumps taken right after showed the main thread THREE, then FIVE, `_rebuild`-family stack frames deep -- `DashboardView._rebuild()` calling into `ExplorerView`'s and `IssuesView`'s own `_rebuild()`s, which in the worst dump looped back into a second `DashboardView._rebuild()` again -- plus two independent `DashboardRebuildWorker` background threads running at once. Gal confirmed: "Investigate and design a fix now."
+
+**Root cause.** `DashboardView._rebuild()`, `IssuesView._rebuild()`, and `ExplorerView._rebuild_sources()` each used to block on their background worker (`DashboardRebuildWorker` / `RankedIssuesWorker` / `DistinctSourcesWorker`) via a nested `QEventLoop` (`loop.exec()`). A nested event loop keeps pumping Qt's queued signals while the outer call hasn't returned yet -- so if a second file finished importing (`IngestedStore.resultsChanged`) while the first rebuild's `QEventLoop` was still spinning, that signal got delivered and handled immediately, **reentering `_rebuild()` from inside itself** and starting a second, nested worker instead of waiting behind the first. Under back-to-back imports this stacks without limit -- worse the faster files finish. This is exactly the same class of bug `AlertsView._rebuild()` (v4.9.37/v4.9.116) and `ExplorerView._run_search()` (v4.9.116) were already fixed for; those two conversions were the direct template for this fix. The existing `IngestedStore._THROTTLE_SECONDS = 0.3` throttle does not prevent this -- it only limits how often the signal FIRES in wall-clock time, and a single rebuild can take tens to hundreds of seconds, far longer than the 0.3s window.
+
+**Fix.** Converted all three call sites to the same async, non-blocking, guard-flag pattern already proven in this codebase: `_rebuild()` (or `_rebuild_sources()`) now only decides whether to start a rebuild and returns immediately -- no nested event loop, so there is no stack frame left to reenter. A `self._rebuilding` (or `self._sources_rebuilding`) flag is set while a worker is in flight; a reentrant call while it's set just records `self._rebuild_pending = True` and returns without starting anything. The worker's completion (`_finish_rebuild()`) clears the flag, renders the result, and -- if a rebuild was requested while busy -- immediately starts exactly one fresh rebuild to catch up (never more than one queued, no matter how many `resultsChanged` signals arrived in between). Workers are fire-and-forget (`worker.finished.connect(worker.deleteLater)`); the existing `:memory:` synchronous bypass (used by all tests) is preserved unchanged, so this only changes real-database (production) behavior. `ExplorerView._rebuild_sources()` needed one extra wrinkle: unlike Dashboard/Issues, it must trigger `_run_search()` itself once the fresh source list arrives, since Explorer's search depends on that list -- the old code called `_run_search()` unconditionally right after `_rebuild_sources()` returned, which is no longer correct now that the source fetch is async.
+
+**Tests.** New `tests/test_view_rebuild_reentrancy.py` (12 tests, 4 per view): a reentrant call while a rebuild is in flight is queued, not started immediately; `_finish_rebuild()` starts exactly one fresh rebuild when one was queued; `_finish_rebuild()` does nothing extra when nothing was queued; and one deterministic integration test per view that patches the worker's `.start()` to fire a second `resultsChanged` mid-flight (via `QTimer.singleShot(0, ...)`) and confirms only ONE worker is ever started, not two. Also fixed two existing tests this conversion exposed: `test_explorer_filters.py`'s `_wait_for_search()` helper now waits on the sources-rebuild flags too (previously it could read "not searching yet" as "done"), and `test_startup_detection_worker.py` added a wait for the now-async Issues rebuild before asserting on its results.
+
+**Test steps:**
+1. `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_view_rebuild_reentrancy.py -v` -- all 12 new tests pass.
+2. `QT_QPA_PLATFORM=offscreen python -m pytest tests/ -k "explorer or issues or dashboard or alerts" -q` -- all affected-view tests pass (176 passed).
+3. `QT_QPA_PLATFORM=offscreen python -m pytest tests/ -q` -- full suite green, 0 regressions.
+4. Manually: import several log files back-to-back in quick succession (drag-and-drop 3-4 files within a few seconds of each other), then check `logscan.log` for `_rebuild`-family lines while imports are still landing -- confirm at most one Dashboard/Issues/Explorer-sources worker is ever running at a time (no more of the nested 3-deep/5-deep stacks the earlier py-spy dumps caught).
+5. Manually: same back-to-back-import scenario, watch the UI -- Dashboard/Issues/Explorer should stay responsive (no "Not Responding") throughout, and each view's final state after all imports finish should reflect ALL the imported data (not just the first or last file) since the fix always runs one more rebuild after a busy period ends.
+
+## v4.9.129 -- US-84: `source_counts` fix for `top_sources()` Dashboard slowness (2026-09-03)
+
+**Report.** After v4.9.128 (US-83) was confirmed working, Gal sent a routine-monitoring py-spy dump (no complaint attached) catching the main thread idle inside `_fetch_live_bundle()` and a background `DashboardRebuildWorker` thread idle inside `top_sources()`. That pattern looked, at first, like the already-correct v4.9.21 nested-`QEventLoop` design working as intended -- but the accompanying `logscan.log` told a different story: `top_sources()` itself had been running 70.492s at that instant, up from 46.888s for the same call earlier the same day; the full Dashboard rebuild that cycle took 258.045s end to end.
+
+**Root cause.** `top_sources()`'s own docstring claimed its `GROUP BY source ORDER BY COUNT(*) DESC` query "scales with the number of DISTINCT sources... not with total record count" -- never actually true: even index-served, a `GROUP BY`/`COUNT(*)` has to walk every row once, so the cost has always scaled with total record count. It only looked cheap on the small databases it was built/tested against.
+
+**Fix.** Added `source_counts` (source, cnt) -- a small summary table kept current automatically by two triggers on `log_records` (`AFTER INSERT`/`AFTER DELETE`; no `AFTER UPDATE` needed -- `source` is never updated in place anywhere in this codebase). `top_sources()` now reads straight from it: genuinely O(distinct sources) regardless of how large `log_records` grows. The table/triggers are unconditional in `_DDL` (free, like `log_records_fts`'s own triggers); the one real cost -- backfilling counts for pre-existing rows -- is a separate, lazy, `schema_meta`-guarded one-time migration (`ensure_source_counts_backfilled()`), called from inside `top_sources()` itself, always from a background thread.
+
+**Also found, NOT fixed here:** the same evidence trail turned up a larger, separate issue -- rapid back-to-back file imports can trigger nested/stacked Dashboard rebuilds (a py-spy dump caught the main thread three `_fetch_live_bundle`/`_rebuild` frames deep, plus two independent `DashboardRebuildWorker` threads running concurrently), and `ranked_issues()`/`active_alerts()`'s own 200,000-row detection passes account for MORE of the 258s than `top_sources()` did. See `claude/us-84-dashboard-rebuild-slowness-notes.md` for the full writeup -- reported to Gal, awaiting direction on whether to continue into it now.
+
+**Tests.** `tests/test_source_counts.py` (new, 9 tests): trigger/backfill correctness, dedup-insert non-double-counting, retention-delete decrementing, retired-source exclusion, end-to-end `top_sources()`. All 3 pre-existing `top_sources()` tests pass unchanged. `bench_top_sources_source_counts_fix.py` (new): OLD vs. NEW query shape, 600K synthetic rows/50 sources.
+
+**Test steps:**
+1. `python -m pytest tests/test_source_counts.py -v` -- all 9 new tests pass.
+2. `python -m pytest tests/test_search_service.py -k top_sources -v` -- all 3 pre-existing tests still pass unchanged.
+3. `python3 bench_top_sources_source_counts_fix.py` -- confirms NEW result matches OLD exactly (same top-5 sources/counts).
+4. `QT_QPA_PLATFORM=offscreen python -m pytest tests/ -q` -- full suite green, 0 regressions.
+5. Manually: on a fresh/upgraded real database, open Overview Dashboard once (triggers the one-time backfill off the main thread) -- confirm the app doesn't freeze and a `ensure_source_counts_backfilled: backfilled source_counts in %.3fs` line appears once in the log, never again on subsequent launches.
+6. Manually: with a large import actively running, watch `logscan.log` for `top_sources: N source(s) in %.3fs` lines -- confirm these stay in the tens-of-milliseconds range even as the database keeps growing, unlike the old 46.888s/70.492s pattern.
+
+## v4.9.128 -- US-83: unbounded UNION-count fix, both severity UNION rewrites (2026-09-03)
+
+**Report.** Right after v4.9.127 was deployed, Gal asked to update his machine, then uploaded three py-spy dumps plus "The search query response is very slow". Confirmed directly: "yes import is running all the time". Per this project's evidence-based discipline, I asked for a fresh `logscan.log` with a real `search: N/M matches in Xs` line before proposing any fix.
+
+**Evidence.** Gal's log (421 lines, ~12 minutes of his real v4.9.127 session) showed his standard query (`severity:unknown or severity:n/a or severity:error or severity:fatal or "critical" or severity:warn`) taking 2.972s-55.628s repeatedly, while imports ran back-to-back with no gap. Total match count barely moved (337K -> 355K) across the whole window, ruling out "the query got more expensive" -- duration tracked concurrent import activity instead. The single cleanest data point: the SAME query, matching the SAME 344,125 rows, took 55.628s at 15:18:42 and 2.972s three seconds later at 15:18:46 -- an 18x swing, with the only difference being a concurrent WAL-checkpoint-busy retry sequence overlapping the slow run. A py-spy dump caught the exact code path live: `Thread 21020 (active)` inside `_union_severity_text_search`, at the same moment `Thread 10164 (active)` was inside `_insert_row` for a concurrent import.
+
+**Investigation, at Gal's request ("investigate a real mitigation").** `_union_severity_search()`/`_union_severity_text_search()`'s own `true_total` COUNT ran an **unbounded** `SELECT COUNT(*) FROM (UNION ...)` -- a real, uncapped cost that scales with true_total, previously (2026-08-29) assumed "already-fast... no change needed" based on a small benchmark, never re-verified at Gal's real scale. `UNION` (not `UNION ALL`) must fully materialize a duplicate-removal structure over the entire matched set before it can return a count -- a trailing `LIMIT` can't make that early-exit, unlike `_bounded_count()`'s plain unordered-`LIMIT` count used elsewhere in this file. Every second spent there is a second the search's read transaction stays open, directly widening the WAL-checkpoint-contention window. Benchmarked directly (`bench_union_count_cap_fix.py`, 600K synthetic rows, ~417K broad match): the unbounded UNION count took 0.327s vs. 0.027s for a `_bounded_count()`-based alternative -- an 11.5x difference even in this fast sandbox, expected to be considerably larger on Gal's real, slower disk under real concurrent-write contention.
+
+**Fix.** Both methods now compute `true_total` via `_bounded_count()` against a plain OR'd WHERE clause, **before** the UNION is ever built. Correctness: a plain SQL `OR` evaluates per-row, so a row matching more than one OR'd branch (e.g. `severity:error` AND contains "critical") is still counted exactly once -- no `UNION`-style dedup needed (verified with a new dedicated test). Once broad, the UNION is never built or run at all -- both COUNT and FETCH use the same capped/bounded WHERE clause; verified end-to-end that a broad `search()` call for Gal's exact query shape executes zero UNION statements. Below the cap, `_bounded_count()`'s `LIMIT` never triggers, so it returns the identical exact count the old UNION-based COUNT would have -- the UNION is still built for the narrow-case exact JOIN fetch exactly as before (that half was never the bottleneck, left unchanged).
+
+**Honestly disclosed trade-off:** once broad, `total_matches` is now the same "at least N" capped floor every other broad-query branch in this file already returns, not an exact deduplicated count (previously an exact 344,125-style number, now "at least 50,000"). Not a new kind of imprecision -- the identical, already-accepted convention used elsewhere in this file since 2026-08-26, now extended to these two UNION rewrites.
+
+**Tests:** 1 new correctness test (overlap dedup), 2 existing tests updated to assert the new behavior (UNION never runs once broad; `total_matches` is the capped floor) -- both previously asserted the now-superseded old behavior. Every other UNION-rewrite test (narrow-case exact counts, ordering, own_log exclusion in both narrow and broad cases, multi-severity/multi-text handling, source-filter interaction) passes unchanged. Full suite: **1264 passed, 0 regressions** (1263 baseline + 1 new).
+
+**Not fixed here, disclosed:** the underlying single-writer WAL architecture is unchanged -- this shrinks the contention window (how long a broad search's read transaction stays open), it does not eliminate it. Gal's continuous back-to-back import workflow should see markedly shorter and rarer stalls, not zero. See `claude/us-83-union-count-checkpoint-contention-notes.md` for the full writeup.
+
+### Test steps (US-83)
+
+1. Run a broad severity+text query (e.g. `severity:unknown or severity:n/a or severity:error or severity:fatal or "critical" or severity:warn`) while an import is running. Confirm the search still returns results and the Explorer footer reads "Showing N of at least 50,000 matching records" once your database has that many matches (previously it showed an exact number like "at least 344,125").
+2. Run the same query on a small/narrow database (well under 50,000 total matches) -- confirm `total_matches` is still an exact count, unchanged from before.
+3. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_search_service.py -v -k union` -- expect all UNION-rewrite tests to pass, including the new `test_mixed_union_rewrite_does_not_double_count_a_row_matching_both_a_severity_and_a_text_branch`.
+4. Run `python3 bench_union_count_cap_fix.py` -- expect the NEW (`_bounded_count()`) line to be noticeably faster than the OLD (unbounded UNION) line, and the end-to-end check to report "UNION SQL executed? False".
+5. Run the full suite: `QT_QPA_PLATFORM=offscreen python -m pytest -q` -- expect 1264 passed, 0 regressions.
+6. Real-world check (the one that actually matters): with imports running continuously as in your normal workflow, capture a fresh `logscan.log` after a day of use and check whether `search: N/M matches in Xs` durations for this query shape are shorter and more consistent than the 2.972s-55.628s spread in the log that led to this fix.
+
+## v4.9.127 -- US-82: honeypot NDJSON log format support (2026-09-03)
+
+**US-82.** Gal uploaded a real file, `honeypot.json` (447MB, 994,692
+lines), plus a Log Explorer screenshot showing every row landing as
+UNKNOWN severity with the raw, unparsed JSON dumped straight into
+Message -- then asked directly: **"Please add US to add support in
+parsing of honeypot logs lines."**
+
+**What the file is, confirmed directly against the complete real
+file:** a MongoDB extended-JSON NDJSON export (one JSON object per
+physical line) from an hpfeeds-based honeypot network (Honeynet-Project-
+style Glastopf/Amun/Dionaea/Snort sensors feeding one shared collection).
+Same root cause class as US-35 (JSON bundle)/US-38 (CSV bundle): every
+`LOG_FORMATS` pattern works line-by-line on real text lines, and this
+file's physical lines are JSON syntax, not log lines -- so nothing could
+ever match, regardless of the real event content inside each object.
+
+**6 real channels, exactly this many records each (994,692 total, 0
+others):** `glastopf.events` (7,199 -- a web-app honeypot),
+`amun.events` (371,317 -- malware/exploit connections, `initial` vs
+`exploit`), `snort.alerts` (40,446 -- IDS alerts as JSON), `dionaea.
+connections` (575,180 -- connection log, `listen`/`reject`/`connect`/
+`accept`), `dionaea.capture` (543 -- malware binary capture metadata),
+`mwbinary.dionaea.sensorunique` (7 -- the captured malware binary itself
+as raw hex, up to ~57KB).
+
+**Fix:** new `honeypot_ingest.py`, mirroring `json_bundle_ingest.py`'s/
+`csv_bundle_ingest.py`'s proven shape (one Source per real `channel`
+value, e.g. `honeypot.json::glastopf.events`), with one real difference:
+since this content has no pre-existing vendor line-syntax to reuse (5 of
+6 channels' payloads are themselves JSON), this module synthesizes its
+own fixed, deterministic single-line-per-record text format and 6 new
+`LOG_FORMATS` patterns (one per real channel) to match it -- streamed
+through the 447MB file ONCE, never materializing all 994,692 records in
+memory at once. Detection is a real shape check (the first 20 lines must
+each parse as a real honeypot record), not just the `.json` extension,
+so ordinary `.json`/JSON-bundle files are completely unaffected. A new
+timestamp format (`%Y-%m-%dT%H:%M:%S.%f%z`, e.g.
+`2014-09-27T05:04:46.363+0000`) means every record gets its real,
+precise timestamp -- never the fallback path. Severity is derived per
+channel from real, mechanically-extractable signals only -- Snort's
+alerts reuse this project's own already-established Priority convention
+verbatim (1/2/3 -> ERROR/WARN/INFO); Amun's real `exploit` events (vs.
+mere `initial` connections) -> ERROR; a Dionaea `listen` row (confirmed
+never carries a real remote endpoint -- Dionaea's own bind/startup
+activity, not attacker traffic) -> INFO, while `reject`/`connect`/
+`accept` (real observed network contact on a honeypot expecting NO
+legitimate traffic) -> WARN; every `dionaea.capture`/
+`mwbinary.dionaea.sensorunique` record -> ERROR (an actual malware binary
+was captured, no "nothing happened" variant of that event). The captured
+binary's own raw hex is never dumped into Message -- summarized as a
+byte count plus a short preview, matching this project's established
+"don't parse raw binary content as text" precedent (US-29, US-78).
+
+**Verified against the complete real 994,692-line file** (89.7s):
+`total_count: 994692`, format counts matching this story's own
+independent per-channel analysis exactly (7,199 + 371,317 + 40,446 +
+575,180 + 543 + 7), **0 unrecognized records, 0 fallback timestamps, 0
+warnings** -- 100% real-line coverage, same evidence bar as every format
+in this project.
+
+**Tests:** 30 new tests in `tests/test_honeypot_ingest.py` -- detection
+(6 different "not a match" shapes correctly declined), full real-shape
+ingestion, every severity branch for all 6 channels (real lines copied
+verbatim from Gal's file, plus one labeled-synthetic Priority=1 Snort
+case since that value never occurs in the real file), the mwbinary
+byte-count/preview summarization, malformed-line/unrecognized-channel
+defensive paths (never dropped), streaming parity, cancellation, and the
+real `ingest_file()` dispatch wiring. One pre-existing test
+(`test_parse_timestamp_format_cache.py`) updated for a real, harmless
+`%z`-vs-`Z` raw-strptime string overlap the new timestamp format
+surfaced (the two formats' own fast-path regexes -- what
+`_parse_timestamp()` actually dispatches through -- remain fully
+disjoint; see `claude/us-82-honeypot-log-format-notes.md` for the full
+writeup).
+
+### Test steps (US-82)
+
+1. Import a honeypot NDJSON file (a MongoDB extended-JSON export with
+   `_id`/`timestamp`/`payload`/`channel` fields, one JSON object per
+   line). In Log Explorer's Source filter, confirm one Source per real
+   `channel` value appears (e.g. `honeypot.json::glastopf.events`,
+   `honeypot.json::snort.alerts`, ...) instead of one blob.
+2. Open a few rows from each Source -- confirm Severity is no longer
+   UNKNOWN/N-A and Message shows a readable summary (not raw `{...}`
+   JSON syntax), and the Timestamp column shows the record's real
+   original time (not an "Inferred timestamp" tag).
+3. Spot-check severities: a Snort alert's Priority 2/3 should show
+   WARN/INFO; an Amun `exploit` event should show ERROR while a bare
+   `initial` connection shows INFO; any `dionaea.capture` or
+   `mwbinary.dionaea.sensorunique` row should always show ERROR.
+4. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_honeypot_ingest.py -v` -- expect 30 passed.
+5. Run the full suite: `QT_QPA_PLATFORM=offscreen python -m pytest -q` -- expect 1263 passed, 0 regressions (1233 baseline + 30 new).
+
+## v4.9.126 -- Fix: both UNION rewrites now exclude LogScan's own log rows by default (2026-09-02)
+
+**No US number assigned**, same convention as the two fixes just below -- found from Gal's own report, mid-session, right after v4.9.125 shipped: **"log scans aren't hidden by default"**, backed by a real screenshot: his exact query (`severity:unknown or severity:n/a or severity:error or severity:fatal or "critical" or severity:warn`) showing 18 straight `logscan.log` rows at the top of Log Explorer's results, with the "LogScan's own log (hidden by default)" Tag checkbox clearly UNCHECKED in the same screenshot.
+
+**Root cause, confirmed directly with a minimal reproduction before writing any fix:** `_union_severity_search()` (2026-08-29, predates US-81 entirely) and `_union_severity_text_search()` (2026-09-02, v4.9.124) both build their own separate UNION SQL directly -- neither one routes through `_search()`'s general-branch `where_sql` mutation that normally applies `exclude_own_log`. When US-81 (v4.9.123) added the own_log exclusion, it was wired into the true no-filter branch and the general branch, but never into either UNION rewrite -- and when v4.9.124 built `_union_severity_text_search()` by generalizing `_union_severity_search()`, it copied that method's existing docstring language ("deliberately not excluding is_timestamp_fallback/is_own_log rows here") without re-verifying that reasoning actually applied to `is_own_log` -- it didn't: that reasoning is specifically about `is_timestamp_fallback`'s interaction with `hidden_by_default_count`'s severity:N/A honesty mechanism (US-77), which `is_own_log` was deliberately designed WITHOUT (own_log is detected purely from a row's source path, never a content-shape tag with a co-occurrence risk -- see US-81's own `exclude_own_log` comment). Net effect: **any query reaching either UNION rewrite (a severity-OR-chain, with or without free text, typed as query_text and mixing in N/A) has never excluded LogScan's own operational log rows, since US-81 shipped** -- this bug is older than v4.9.124, just newly visible once Gal started using this exact query shape heavily.
+
+Reproduced directly with a minimal test (a real ERROR row plus an own_log-tagged ERROR row, same severity) before writing any fix: both `severity:error or severity:n/a` (pure UNION rewrite) and `severity:error or severity:n/a or "critical"` (mixed UNION rewrite) returned the own_log row alongside the real one, matching Gal's screenshot exactly.
+
+**Fixed:** both `_union_severity_search()` and `_union_severity_text_search()` now take a new `exclude_own_log: bool = False` parameter (passed from `_search()`'s already-computed `exclude_own_log` variable, the same one the general branch already uses); when true, every UNION branch's SQL gets `AND is_own_log = 0` appended, and the broad-case (`_TOTAL_MATCHES_SCAN_CAP`-exceeded) rebuilt WHERE clause gets the same treatment before being handed to `_bounded_rows()`. `is_timestamp_fallback` is deliberately left exactly as it was in both methods -- that omission was correct all along, only `is_own_log`'s was a real bug. The existing "explicitly check the Tag checkbox to reveal it" escape hatch (US-81) continues to work identically through both UNION paths, verified directly.
+
+**Tests:** 5 new tests in `tests/test_search_service.py` -- the exact-reproduction bug fix for both the pure and mixed UNION rewrites, the Tag-checkbox reveal escape hatch for both, and a broad-case (over-the-cap, `_bounded_rows()`) exclusion test.
+
+### Test steps (this fix)
+
+1. Type a query mixing several severity checks including N/A (with or without a free-text OR term), e.g. `severity:unknown or severity:n/a or severity:error` -- with the "LogScan's own log" Tag checkbox UNCHECKED, confirm `logscan.log`'s own rows no longer appear in the results.
+2. Check the "LogScan's own log" Tag checkbox -- confirm those rows reappear (the escape hatch still works).
+3. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_search_service.py -v` -- expect 176 passed (171 from v4.9.125 + 5 new).
+4. Run the full suite: `QT_QPA_PLATFORM=offscreen python -m pytest -q` -- expect 1233 passed, 0 regressions.
+
+## v4.9.125 -- Fix: `_search()` now self-heals the `is_reference_file` index too (2026-09-02)
+
+**No US number assigned**, same convention as v4.9.124 just below -- a follow-up gap found in v4.9.124's own fresh evidence, not a pre-planned backlog item.
+
+Gal, right after v4.9.124 shipped, sent (with no separate commentary) a fresh `logscan.log` plus a live `py-spy dump --pid 10536`. The log confirmed v4.9.124's main fix DID work -- his real `severity:unknown or severity:n/a or severity:error or severity:fatal or "critical" or severity:warn` query, which used to take 24-57s, now mostly completed in 1-2s. But the SAME log also showed `search: 5/2157570 matches in 4.488s` -- **4-5 seconds for a query matching only 5-21 real rows** (`severity:unknown or severity:n/a or severity:trace or severity:error or severity:debug`, no free text at all), which should be near-instant -- and the py-spy dump caught the search thread active inside `_union_severity_text_search`'s own `COUNT` query. Presented directly to Gal as a separate, newly-found issue with the root cause explained; **Gal chose "Yes, fix it now (Recommended)."**
+
+**Root cause, confirmed directly, not guessed:** `ensure_reference_file_index()` (the 2026-08-24 fix that makes `severity:n/a` compile to an indexed `lr.is_reference_file = 1` comparison instead of an un-indexable `EXISTS(json_each(tags)...)` scan) is -- deliberately, per its own docstring -- only ever called from two BACKGROUND workers (`startup_detection_worker.py`, `dashboard_rebuild_worker.py`), never from `_search()` itself, unlike `ensure_timestamp_fallback_index()`/`ensure_own_log_index()`, which both already self-heal directly inside `_search()`. That's a real gap: any UNION-rewrite query touching `severity:n/a` -- the existing `_union_severity_search()` (2026-08-29) AND v4.9.124's own new `_union_severity_text_search()` alike, since both compile N/A the exact same way -- silently falls back to a full `SCAN lr` over the WHOLE table for that one branch whenever a search runs before either background worker has gotten around to building the index. Confirmed directly: the identical UNION `COUNT` query against the identical database took ~1.02s with no index built yet vs. ~0.47s once `ensure_reference_file_index()` had actually run (`EXPLAIN QUERY PLAN` showing `SCAN lr` before, `SEARCH ... USING COVERING INDEX idx_log_records_is_reference_file` after). At Gal's real, much larger, continuously-growing table, under his real heavy-import load (where those background workers can easily be busy/queued behind the import itself), this gap is very likely the dominant cost behind the remaining 4-11s spikes seen even after v4.9.124's own fix.
+
+**Fixed:** `_search()` now also calls `ensure_reference_file_index(self.store.connection)`, right alongside the two self-heal calls it already makes for `is_timestamp_fallback`/`is_own_log` -- same lazy, cheap-once-built idiom (a single `sqlite_master` metadata check on every call after the first real build), safe to call from here specifically because `_search()` always runs on a background search-worker thread (`search_worker.py`), never `MainWindow.__init__`'s synchronous startup connection -- the one context `ensure_reference_file_index()`'s own docstring actually warns against.
+
+**Tests:** 2 new tests in `tests/test_search_service.py` -- a self-heal integration test (mirroring the existing `is_own_log` equivalent) confirming `_search()` builds the index when missing, and a direct regression test confirming a `severity:n/a`-involving UNION-rewrite query is indexed (never a full scan) on the very FIRST search against a brand-new database, with no background worker ever having run. Plus 4 pre-existing SQL-trace-counting tests updated (same mechanical fix as v4.9.123/US-81's own equivalent update) to account for the new self-heal statements. **Full suite: see test steps below for the exact command/expected count.**
+
+### Test steps (this fix)
+
+1. On a fresh database (or right after a large import finishes, before the app has been idle long enough for its background workers to catch up), run a query that includes `severity:n/a` (e.g. the default Explorer view, or any severity-checkbox chain including N/A) -- confirm it returns quickly even for a very small number of matches, instead of taking several seconds.
+2. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_search_service.py -v` -- expect 171 passed (169 from v4.9.124 + 2 new).
+3. Run the full suite: `QT_QPA_PLATFORM=offscreen python -m pytest -q` -- expect 1233 passed, 0 regressions.
+
+## v4.9.124 -- Fix: severity-OR-chain-mixed-with-free-text searches no longer take 24-57 seconds (2026-09-02)
+
+**No US number assigned** (a newly-discovered performance issue found while investigating Gal's own live evidence, not a pre-planned backlog item -- versioned directly, same convention this file already uses for several earlier fixes that also weren't tied to a backlog US number).
+
+Gal, real evidence, two independent sources: (1) a real `logscan.log` showing `search: 2000/N matches in Xs` at **24.464s, 17.963s, 30.639s, then 56.672s**, as the database's `true_total` grew from ~1.06M to ~1.49M real rows, all for the same query, `severity:unknown or severity:n/a or severity:error or severity:fatal or "critical"`; (2) a live `py-spy dump --pid 21580` pasted alongside another `logscan.log`, showing `Thread 23632 (active)` sitting exactly inside `_search` at the free-text/window-function branch (`search_service.py:2193` at the time). Presented to Gal directly, with the root cause explained; **Gal chose "Yes, fix it now."**
+
+**Root cause:** this project already has two narrow, targeted fixes for broad/expensive query shapes -- the 2026-08-29 UNION rewrite (`_severity_or_chain_values()`/`needs_union_rewrite`/`_union_severity_search()`, for a severity-only OR-chain mixing in N/A) and the 2026-08-24 "BROAD-FILTER FIX" (`_ast_contains_text()`, a cheap two-query split for a field-only query with no free text at all). Gal's query falls between both: `_severity_or_chain_values()` returns `None` the instant its walk hits the `"critical"` free-text term (by that function's own documented, deliberate design -- a `Text` leaf anywhere disqualifies the whole chain), so it never reached the UNION rewrite; and it also fails `_ast_contains_text(ast) == False` (it plainly does contain a `Text` node), so it never reached the cheap two-query split either. With both existing fixes declining to take it over, it fell all the way through to the single MOST expensive path left in this file: the free-text/window-function branch, which runs `SELECT *, COUNT(*) OVER() AS _total_matches FROM log_records lr WHERE {where_sql} ORDER BY lr.timestamp DESC LIMIT ?` as ONE query -- combining a non-index-eligible severity OR (spanning both the `severity` column and, once N/A is in the mix, the separate `is_reference_file` column) with an FTS5 `MATCH` clause, all inside a window function that SQL's own evaluation order forces to fully materialize and sort BEFORE `LIMIT` can trim it down. Confirmed directly via `EXPLAIN QUERY PLAN` against a real 1.5M-row synthetic benchmark shaped like Gal's own severity/text mix: the old query plan shows `SCAN lr` (a full table scan -- the combined OR isn't index-eligible as one clause) plus `USE TEMP B-TREE FOR ORDER BY` (a blocking sort over the entire matched set) -- the exact same cost class the 2026-08-29 UNION rewrite's own comment already root-caused for a different query shape, just reached here via a shape that fix didn't cover.
+
+**Fix:** new `_severity_or_text_chain()` (`search_service.py`), mirroring `_severity_or_chain_values()`'s exact recursive-OR-walk discipline but permissive of `Text` leaves too -- if the AST is EXCLUSIVELY an OR-chain (any nesting) of severity and free-text leaves, returns `(severity_values, text_values)`; returns `None` for anything else (a `FieldIn` leaf, a different field name, an `And`/`Not` anywhere), same "unrecognized shapes fall through unchanged, never mishandled" discipline as every other narrow fix in this file. New gate `needs_mixed_union_rewrite` requires AT LEAST ONE severity term AND AT LEAST ONE text term (plus no severity/source checkboxes also applied, same precondition the existing UNION rewrite already uses) -- so a pure severity-only chain keeps using the existing, already-verified UNION rewrite unchanged, and a pure multi-text OR-chain (no severity at all, never shown to be slow) is left completely untouched. New `_union_severity_text_search()` generalizes `_union_severity_search()`: one independently-indexed UNION branch per severity value (via `_compile_field`, unchanged) PLUS one UNION branch per free-text value (via `compile_ast(Text(value))`, which compiles to an FTS5 `MATCH` against `log_records_fts`) -- forcing an index-driven plan (a real B-tree index for each severity branch, the FTS5 index itself for each text branch) for every branch instead of leaving SQLite's planner to weigh one combined OR spanning three different indexing mechanisms. Same broad-case treatment as the existing UNION rewrite: once the (fast, index-driven) `COUNT` crosses `_TOTAL_MATCHES_SCAN_CAP` (50,000 -- which is exactly Gal's real, very-broad-match case: 845,481 of 1.5M rows matched in the verification benchmark), the row FETCH routes through the same already-proven, already-shipped `_bounded_rows()` (`NOT INDEXED`, capped at `_ROW_FETCH_SCAN_CAP` = 100,000 rows scanned) instead of an unbounded scan+sort over the entire matched set -- a BOUNDED cost regardless of how large `true_total` or the table itself grows, unlike the old single-query path whose cost scaled directly with both.
+
+**Verified directly** against a real 1.5M-row synthetic benchmark reproducing Gal's exact query shape and a comparably broad match rate (`bench_mixed_union_fix.py`, new): `EXPLAIN QUERY PLAN` confirms the fetch phase changes from `SCAN lr` + `USE TEMP B-TREE FOR ORDER BY` (unbounded, scales with match count) to a capped `SCAN log_records` limited to `_ROW_FETCH_SCAN_CAP` rows before the filter even runs (bounded, constant cost) -- the same structural fix already shipped and proven for `_union_severity_search()`'s own broad case. Wall-clock in this sandbox (a small, fast environment) doesn't reproduce Gal's 24-57s directly -- consistent with this project's own repeated history (v4, v4.4, v4.6, v4.7, the ANALYZE fix) of fixes that show a real structural difference in `EXPLAIN QUERY PLAN` before wall-clock catches up on Gal's actual machine; the structural (plan-level) evidence is what this fix's verification relies on, same precedent as those earlier fixes.
+
+**Tests:** 9 new tests in `tests/test_search_service.py` (new section, right after the existing UNION-rewrite tests) -- an end-to-end reproduction of Gal's exact query shape (correct results, confirmed to take the new UNION path and NOT the old `COUNT(*) OVER()` path), a pure-severity-chain non-interference check, a pure-text-chain non-interference check, severity-checkbox and Source-filter exclusion checks (same precedent as the existing rewrite's own tests), a bounded-row-fetch-over-the-cap test, a below-cap-exact-JOIN test, a bounded-fetch-ordering test, and a multi-severity/multi-text-term coverage test. **Full suite: 1226 passed, 0 regressions (1217 before this fix + 9 new).**
+
+### Test steps (this fix)
+
+1. In Log Explorer's query line, type a query mixing several severity checks with a free-text OR term -- e.g. `severity:unknown or severity:n/a or severity:error or severity:fatal or "critical"` -- against a large database (several hundred thousand+ records). Confirm results appear quickly (well under a second in normal use) instead of visibly hanging.
+2. Confirm the returned rows are actually correct: every row shown should either have one of the listed severities (or be tagged N/A/reference-file) OR contain the free-text term somewhere in its message -- spot-check a few rows against what's shown.
+3. Try a pure severity-only OR-chain (no free-text term), e.g. `severity:unknown or severity:n/a or severity:error` -- confirm this still works exactly as it did before this fix (unaffected).
+4. Try a query mixing this shape with a Severity checkbox filter or a Source filter selected at the same time -- confirm it still returns correct results (this specific optimization is deliberately skipped in that case, falling back to the existing, already-correct path).
+5. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_search_service.py -v` -- expect 169 passed (160 existing + 9 new).
+
+## v4.9.123 -- US-81: LogScan's own operational log no longer floods Log Explorer's default "latest" view (2026-09-02)
+
+**US-81.** Gal, real screenshot: Log Explorer's default no-filter "latest" view (2,000 of at least 83,782 matching records) showing 18 straight rows, all `logscan.log` -- LogScan's own operational log, which Gal separately watches as a Source specifically to help debug the app -- with zero rows from any of the files he'd actually imported (2017-dated `access.log.*.gz` files, Snort `alert.full` alerts). Follow-up, after selecting a "Last 1 hour"/"Last 24 hours" preset and seeing the same shape: **"in addition the 'last hour' filter in search not working also"** (this specific symptom later stopped reproducing once the active bulk import settled -- see below).
+
+**Root cause, confirmed directly against a real `logscan.log` upload captured mid-bulk-import:** every one of `logscan.log`'s own lines carries a genuinely-parsed, real timestamp (never a `timestamp_fallback` value) that is, by construction, always the current wall-clock second, because the app is actively writing that file live while Gal is looking at Explorer. Since every "latest" ranking sorts by `timestamp DESC` (US-72), this makes `logscan.log`'s own rows unconditionally outrank any real historical content -- 2017-dated access logs, 2012-dated Snort alerts -- for as long as the app keeps running. Same flooding shape as US-77's fabricated fallback timestamps, just via a genuinely real one this time, so US-77's own `is_timestamp_fallback` exclusion doesn't catch it. This also reaches `_search()`'s general (since/until) branch, not just the true no-filter one -- confirmed real evidence a "Last 1 hour"/"Last 24 hours" preset hits that exact code path, so without a fix there too, a time-range preset would show mostly/only `logscan.log`'s own diagnostic noise instead of real content.
+
+Presented to Gal as a real design/UX tradeoff (same convention as US-72/US-77) with three options; **Gal chose "add a show/hide toggle."** Implemented matching this project's own existing convention for exactly this class of tag (administrative/self-referential noise that would otherwise dominate the default view) -- hidden from the default ranking unless the new "LogScan's own log" Tag-filter checkbox is explicitly checked, same treatment already used for "Blank source line"/"No native severity in source format." Unlike those two (a client-side, post-fetch filter -- fine for tags that don't cluster at the top of a timestamp-sorted fetch), `own_log` needed the same real, indexed-column, SQL-level exclusion `is_timestamp_fallback` uses (US-77): a post-fetch filter would fetch the top `limit` rows BY TIMESTAMP first (still ~100% `logscan.log` while the app is running) and only THEN filter them out, leaving Explorer showing almost nothing instead of the real content underneath.
+
+**Fix:** new `_is_own_log_source()` (`normalizer.py`) tags a row "own_log" purely from its source path matching LogScan's own documented log location (`app_logging.py`'s `default_log_dir()`: `~/.logscan/logs/logscan.log`, rotated as `logscan.log.1` .. `.5`) -- never guessed from content shape. New indexed `is_own_log` column (same lazily-self-built pattern as `is_timestamp_fallback`/`is_reference_file`: `ensure_own_log_index()`, called from `StartupDetectionWorker`/`DashboardRebuildWorker`/`_search()` itself), kept in sync at write time. `_search()`'s true no-filter branch AND its general (since/until/severity) branch both exclude `is_own_log = 0` by default; `records_for_detection()`/`timestamps_for_volume()` (Issues/Alert Center/Dashboard) exclude it unconditionally, same as they already do for fallback rows. Deliberately does NOT apply when a Source filter is active at all (`_per_source_bounded_search()`, and the general branch when `sources` is set) -- a Source filter is an explicit ask for exactly those sources, so explicitly checking `logscan.log` itself in the Source picker still shows its content in full, preserving the "still fully visible by explicitly selecting it" escape hatch.
+
+**On the "Last hour not working" report specifically:** by the time a fresh `logscan.log` was captured for direct investigation, the symptom had stopped reproducing (Gal: "its seems that now the search works ok") -- confirmed via the log that "Last 1 hour"/"Last 24 hours" was returning real, non-zero pages at that point. No separate fix was made for that report beyond this one (which independently helps: own_log rows were very likely a large part of what looked wrong in a time-range preset during the heavy import). If a since/until-only search ever again shows 0 rows despite a large true total, that would point at `_bounded_rows()`'s same global-rowid-window approximation US-80 already fixed for the Source-filtered case, not yet extended to the time-range-only case -- flagged here for the record, not fixed speculatively without real evidence.
+
+**Tests:** 7 new tests in `tests/test_search_service.py` (US-81 section) -- no-filter exclusion, explicit tag-filter reveal, time-range-preset exclusion, explicit-Source-filter escape hatch, `records_for_detection()`/`timestamps_for_volume()` exclusion, and a self-heal/query-plan test -- plus a new `tests/test_own_log_index.py` (6 tests, mirroring `test_timestamp_fallback_index.py`) and `tests/test_own_log_detection.py` (14 tests: `_is_own_log_source()` unit coverage plus two real `ingest_file()` end-to-end checks). **Full suite: see test steps below for the exact command/expected count.**
+
+### Test steps (US-81)
+
+1. With a large database and the app actively importing (or right after a big import), open Log Explorer with the query line empty and no filters -- confirm the top rows are real imported content, not a run of `logscan.log` rows.
+2. In the Tags panel, check "LogScan's own log (hidden by default)" -- confirm `logscan.log`'s own rows now appear (this is the show/hide toggle).
+3. Uncheck it again, then select "Last 1 hour" (or "Last 24 hours") from the time-range preset -- confirm the results aren't dominated by `logscan.log` rows either.
+4. In the Source filter, explicitly select `logscan.log` itself (and nothing else) -- confirm its own content still shows up in full (this must keep working even with the Tag checkbox unchecked).
+5. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_search_service.py tests/test_own_log_index.py tests/test_own_log_detection.py -v` -- expect 171 passed.
+
+## v4.9.122 -- US-80: Source-filtered "latest" searches no longer silently return 0 rows during a large bulk import (2026-09-02)
+
+**US-80.** Gal, real report during an active bulk import of a whole folder of dissimilar files: **"the search now seems not to work for latest logs lines import please check it"**, then **"its now returns only the 2000 first rows in log explorer"**, then a real screenshot ("Showing 0 of at least 50,000 matching records" with the Source filter narrowed to `openstack_abnormal.log`/`openstack_normal1.log`/`openstack_normal2.log`/`network_log_samples.txt`), confirmed directly against 3 separate real `logscan.log` uploads (`search: 0/50000 matches ... sources=[...those exact 4 files...]`). Once traced and explained, Gal's own follow-up: **"please fix it to be latest 2000 when query line is empty."**
+
+**Root cause, confirmed from the code and Gal's own real logscan.log:** `_search()`'s broad-query branch (true match count >= `_TOTAL_MATCHES_SCAN_CAP`, 50,000) was unconditionally routing every broad query -- Source-filtered ones included -- through `_bounded_rows()` (the mechanism built 2026-08-26 to avoid a different, real blocking-sort freeze). `_bounded_rows()` approximates "most recent" by grabbing only the most recently INSERTED `_ROW_FETCH_SCAN_CAP` (100,000) rows database-WIDE (by rowid, an insertion-order proxy) and only THEN applying the filter -- an approximation its own docstring already honestly discloses can under-return when "a broad query's matches are concentrated in OLDER data outside this window." Gal's real workflow (bulk-importing a whole folder of unrelated files, one after another) hits that exact extreme every time: `openstack_abnormal.log`/`openstack_normal1.log`/`openstack_normal2.log` (real 2017-dated content, 200,000+ records between them) were imported EARLIER in the session, and by the time he filtered to them, several hundred thousand OTHER rows (`Zookeeper.log`, `debug.log`, `Mac.log`, the `kavremvr*` files, a live `anomaly_label.csv` import still running) had been inserted afterward -- pushing every one of their rows completely outside the recent-100,000-by-rowid window, so the Source filter matched nothing left in it, even though `_bounded_count()` (a separate, correct, unbounded-scan count) honestly reported "at least 50,000" real matches.
+
+**Fix:** a Source filter is always a small, closed set of exact values (Explorer's Source picker is checkboxes, never free text) -- unlike the arbitrary severity/since/until shapes `_bounded_rows()`'s `NOT INDEXED` trick still has to protect against a real `MULTI-INDEX OR` merge-sort risk, a single `source = ?` equality is one index range, never a multi-branch OR that needs merging. New `SearchService._per_source_bounded_search()`: one small, genuinely indexed query per selected source (`WHERE source = ? ORDER BY timestamp DESC LIMIT ?`, each independently capped at the page limit), merged and re-sorted by timestamp in Python. A new compound `idx_log_records_source_timestamp (source, timestamp)` index (lazily self-built, same proven pattern as every other index added this session) makes each of those per-source queries a single index-only scan -- no table-wide sort, no scan, bounded cost regardless of total table size.
+
+Verified directly against a synthetic ~1M-row benchmark shaped like Gal's real database (one source holding ~140,000 rows, ~800,000 rows from other sources inserted afterward): the OLD `_bounded_rows()`-shaped query reproduced the exact bug (0 rows); the NEW per-source query returned the correct 2,000 rows in ~5ms with an index-only `EXPLAIN QUERY PLAN` (no scan, no sort). This is scoped narrowly -- only Source-filtered broad queries change; a query with no Source filter still uses the existing, unchanged `_bounded_rows()` path exactly as before.
+
+**Tests:** 4 new tests in `tests/test_search_service.py` -- reproduces the exact bug shape with real inserted rows (a target source's rows inserted first, then enough rows from other sources inserted afterward to push the target outside the old window -- confirmed this returns the real data instead of 0), a multi-source interleaved-timestamp merge test, a combined Source+Severity filter test, and a SQL-shape test confirming the new indexed path (not `_bounded_rows()`'s `NOT INDEXED`) is actually used. **Full suite: 1190 passed, 0 regressions, twice back-to-back (~350s each run).**
+
+### Test steps (US-80)
+
+1. With a large database (well over 50,000 records for the sources you're about to pick), in Log Explorer, open the Source filter and narrow it down to one or a few specific, already-imported files.
+2. Confirm the results table shows real rows from those sources (not "Showing 0 of at least N matching records") -- the "Showing X of at least N" banner should now show a real X close to 2000 (or the true count if smaller), not 0.
+3. With 2+ sources selected at once, confirm the shown rows are a genuine mix from all selected sources (not just one), sorted by Timestamp descending.
+4. Combine the Source filter with a Severity checkbox filter -- confirm every shown row matches both.
+5. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_search_service.py -k source_filtered_broad -v` -- expect 4 passed.
+
+## v4.9.121 -- US-76: Snort/Suricata "full alert" multi-line IDS log format support (2026-09-02)
+
+**US-76.** Opened earlier after a Log Explorer screenshot showed UNKNOWN-severity rows from an "alert.full" file, blocked pending a real sample (the story's own notes doc said "needs the actual raw alert.full file"). Gal then uploaded 3 real files -- `alert.full.maccdc2012_00013.pcap` (captioned "alerts logs example"), `alert.full.maccdc2012_00002.pcap`, and `alert.full.maccdc2012_00003.pcap`.
+
+**About the ".pcap" extension / Gal's follow-up "its pcap files":** despite the extension, and despite it looking like a binary packet capture, directly inspecting all 3 files (the `file` command, and reading their actual content) confirms they are genuinely plain ASCII text -- real Snort/Suricata "full alert" IDS log output, not a binary capture. The very first bytes of the first file are literally:
+
+```
+[**] [1:399:6] ICMP Destination Unreachable Host Unreachable [**]
+[Classification: Misc activity] [Priority: 3]
+03/16-16:26:48.330000 192.168.202.1 -> 192.168.202.76
+ICMP TTL:255 TOS:0x0 ID:45501 IpLen:20 DgmLen:56
+...
+```
+
+not a pcap file's binary magic number (`0xa1b2c3d4`/`0xd4c3b2a1`). This is the exact same false alarm already hit once before on this same MACCDC2012 dataset during US-56 (that story's own comment records Gal's matching follow-up at the time, "the new US is about pcap logs files and messages," confirming it was about alert content there too) -- most likely these tools kept the ".pcap" suffix because they were produced by running Snort/Suricata against a same-named `.pcap` capture file, not because the alert-output content itself is a capture.
+
+**Real evidence, verified exhaustively before writing any code:** concatenated all 3 real uploaded files (337,717 total real lines, 44,735 real alert blocks) and ran a standalone match-rate script against the header regex plus a candidate set of continuation-line patterns -- iterated until reaching **100% line-shape coverage: 0 unmatched lines out of 337,717**, the same "verified against the complete file, never a guess" bar as every format in this project.
+
+**Format.** Snort/Suricata's classic multi-line "full" alert mode (as opposed to `snort_fast_alert`'s one-line "fast" mode, US-56): one alert is a header line (`[**] [gid:sid:rev] message [**]`) followed by several fixed-shape detail lines -- Classification/Priority, timestamp+src->dst addresses, a protocol header (TCP/UDP/ICMP), TCP flags/Seq/Ack/Win or ICMP Type/Code, optional TCP Options, an optional nested "ORIGINAL DATAGRAM DUMP" / "END OF DUMP" payload-echo section (with its own nested address/protocol/Len lines), and optional `[Xref => url]` reference lines (sometimes several concatenated on one physical line with no separator) -- blank-line separated from the next alert.
+
+Only the header line is registered as a new `snort_alert_full_header` `LOG_FORMATS` pattern; every detail line folds in as a continuation via a new, narrowly-scoped pattern list in `parser_layer.py` (`_SNORT_ALERT_FULL_CONTINUATION_PATTERNS`, 16 real-evidence-backed shapes), gated on `self._open_record.format == "snort_alert_full_header"` -- deliberately NOT the unconditional `skybox_trace`-style "any line continues" override, since that would swallow the blank line that has to close each alert block.
+
+**Severity.** Reuses `snort_fast_alert`'s exact, already-shipped Priority->severity mapping (lower Priority number = more severe: 1->ERROR, 2->WARN, 3->INFO), pulled from the Classification/Priority continuation line via a small regex search rather than re-derived, for consistency between Snort's two alert output modes. Verified against the complete real evidence: every one of the 44,735 real alerts carries one of exactly these 3 values -- 0 unmatched, 0 left UNKNOWN.
+
+**Message column.** Same "make the real captured fields visible at a glance" convention as `snort_fast_alert`: the Message column shows the real alert text plus the Classification/Priority and endpoint summary pulled back out of the continuation lines, e.g. `ET POLICY Outgoing Basic Auth Base64 HTTP Password detected unencrypted [Classification: Potential Corporate Privacy Violation] [Priority: 1] [192.168.202.76:54231 -> 192.168.229.156:80]`. The full raw detail (every continuation line, including nested dump sections and Xref references) is still shown in full in the record's stack-trace/detail panel.
+
+**Timestamp.** Same year-less gap as `snort_fast_alert` (`MM/DD-HH:MM:SS.ffffff`, no year) -- deliberately not added to `_TIMESTAMP_FORMATS` (fabricating a year would misrepresent the real date), so it falls through to the existing `timestamp_fallback` mechanism (ingestion time + "Inferred timestamp" tag), same as every other year-less format in this codebase.
+
+**Tests:** `tests/test_snort_alert_full_log_format.py`, 14 new tests, built from 5 real alert blocks copied verbatim out of the uploaded files (Priority 1/TCP, Priority 2/UDP with 4 concatenated Xrefs, Priority 3/ICMP with a nested DATAGRAM DUMP, Priority 3/TCP with TCP Options, Priority 3/ICMP Timestamp Reply) -- covering: no physical line dropped, every header recognized, blank-line separators stay their own record (not merged into either neighboring alert), no alert fragments into a bogus standalone "unrecognized" record, all 3 Priority->severity mappings, multi-Xref concatenation, the nested DATAGRAM DUMP section, TCP Options, the rare ICMP-timestamp-reply shape, the year-less-timestamp fallback, the Message column's built content, and a synthetic defensive test confirming an out-of-range Priority value stays honestly UNKNOWN rather than guessed.
+
+Also directly re-ran `ingest_file()` against the complete, real, unmodified content of all 3 originally-uploaded files (not just the fixture excerpts) as a final check: 44,735/44,735 real alert blocks recognized as `snort_alert_full_header`, 0 non-blank unrecognized fragments, every alert resolved to a real severity (INFO 23,120 / WARN 16,778 / ERROR 4,837 -- 0 left UNKNOWN).
+
+**Full suite: 1186 passed, 0 regressions (confirmed twice back-to-back, ~325s each run).**
+
+### Test steps (US-76)
+
+1. Take any real Snort/Suricata "full alert" file (e.g. one of Gal's own `alert.full.maccdc2012_*` files) and add it via Add Logs (drag-and-drop or Browse).
+2. In Log Explorer, filter Source to that file. Confirm every alert block shows as ONE row (Format column reads `snort_alert_full_header`), not one row per physical line, and not fragmented into extra "unrecognized" rows.
+3. Confirm severity is never UNKNOWN for a real alert row: Priority 1 alerts show ERROR, Priority 2 show WARN, Priority 3 show INFO.
+4. Confirm the Message column shows the real alert text plus a `[Classification: ...] [Priority: N]` and `[src -> dst]` summary, e.g. `ET POLICY Outgoing Basic Auth Base64 HTTP Password detected unencrypted [Classification: Potential Corporate Privacy Violation] [Priority: 1] [192.168.202.76:54231 -> 192.168.229.156:80]`.
+5. Open a row that had a nested "ORIGINAL DATAGRAM DUMP" section or `[Xref => ...]` reference lines (e.g. an ICMP Destination Unreachable alert) -- confirm the detail/stack-trace panel shows the FULL original multi-line block (Classification/Priority line, timestamp+address line, protocol header, dump section if present, all Xref lines), not truncated or dropped.
+6. Confirm the Timestamp column shows a real value tagged "~ Inferred timestamp" (hover/tag filter) for every row, since this format's own timestamp text has no year -- this is expected, not a bug.
+7. Run `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_snort_alert_full_log_format.py -v` -- expect 14 passed.
+
+## v4.9.120 -- US-79: Log Explorer results table gets click-to-sort column headers (Timestamp/Severity/Source/Message); also re-syncs a stale local test checkout (2026-09-02)
+
+**US-79.** Gal: "Please open US to add support in sorting per any log lines tabs such as time/source/name etc. in log explorer section", then, resolving that US's own central design question: "re sort of the same page not rerun the query."
+
+Clicking a Log Explorer results-table column header now sorts the currently-displayed page of rows by that column -- purely client-side, per Gal's own instruction, never a new backend query with a different `ORDER BY` (this app has repeatedly hit and fixed full-table-scan-and-sort freezes before -- the NO-FILTER FIX/v4.9.7, `COUNT(*) OVER()`/v4.9.3, US-77's own indexed-column approach -- a true full-dataset sort per column would have needed a new index per sortable column with no guarantee of staying fast at scale). Click once to sort ascending, click the same header again to reverse, click a different header to switch columns (starting ascending); a small arrow shows the active column/direction. All 4 columns are sortable:
+
+- **Timestamp** -- chronological (the already millisecond-formatted display value sorts correctly as plain text).
+- **Severity** -- by REAL severity rank (TRACE < DEBUG < INFO < WARN < ERROR < FATAL, UNKNOWN/"N/A" last), not alphabetically -- a plain text sort would wrongly put FATAL before WARN.
+- **Source** -- alphabetical, case-insensitive.
+- **Message** -- alphabetical, case-insensitive.
+
+Whatever sort is active stays active across subsequent searches/filter changes (re-applied to each fresh page of results), rather than resetting to newest-first every time a filter checkbox is toggled.
+
+See `claude/us-79-explorer-column-header-sorting-notes.md` for the full design-question writeup and resolution.
+
+**Test steps (manual, for Gal):**
+1. Ingest any log file with a mix of severities and sources, open Log Explorer, run a search/filter that returns several rows.
+2. Click **Severity** once -- rows reorder low-to-high real severity (INFO/WARN/ERROR/FATAL -- FATAL last, not alphabetically second); a small arrow appears in that header.
+3. Click **Severity** again -- order reverses, arrow flips.
+4. Click **Timestamp** -- switches to chronological order (oldest first); Severity sort no longer active.
+5. Toggle a filter checkbox so the query re-runs -- confirm the table stays sorted by Timestamp, not reset to newest-first.
+6. Click **Source**, then **Message** -- each sorts alphabetically, case-insensitive.
+7. Confirm none of these clicks show any query/search delay -- instant, since it never re-runs the search (per Gal's own "re sort of the same page not rerun the query" instruction).
+
+New automated tests: `tests/test_explorer_column_sort.py`, 9 tests, all passing. Full suite run twice back-to-back: 1172 passed both times, no regressions.
+
+**Separately: re-syncing a stale local test checkout.** Gal reported 9 test failures on his own machine (`tests/test_add_logs.py`, `tests/test_search_service.py`, `tests/test_spark_log4j_slash_timestamp_format.py`) that do NOT reproduce against this project's own source tree -- confirmed directly: his checkout's `logscan_desktop_app/__init__.py` still read `__version__ = "4.9.118"`, but its `tests/test_add_logs.py`/`tests/test_search_service.py` were missing test fixes that were already made (and already verified passing, twice, full-suite) earlier in this same v4.9.118 work -- i.e. the v4.9.118 delivery he received was built from an older snapshot than what those fixes actually landed in, before this v4.9.120 zip. Every one of the 9 failures he saw is a genuinely already-fixed test in the current tree, not a new regression -- this build simply re-syncs his checkout with the correct, fully-fixed files (bundled together with US-79 above and the previously-held-back v4.9.119 US-78 fix below, since a partial re-sync would leave the same staleness risk). Re-running the full suite from this fresh copy should show 1172 passed, 0 failed.
+
+## v4.9.119 -- US-78: plain domain-list files (e.g. zeus_dga_domains.log) are now detected and skipped cleanly, not imported as thousands of fake UNKNOWN-severity log lines (2026-09-02)
+
+Gal, after US-78 was opened for `zeus_dga_domains.log` (a real, 31,000-
+line Zeus/GameOver Zeus DGA threat-intel wordlist -- bare domain names,
+one per line, no timestamp or severity concept anywhere in the format)
+and presented with the real design question of whether to treat it like
+a reference file or build active domain cross-referencing, gave a third,
+clearer direction: **"reg. zeus files if its not logs please don't
+parse it and skipp this file with message to the user."**
+
+**Fix:** same "detect a real, mechanical, conservative content signal
+and skip cleanly with a clear message" treatment as US-29's binary-file
+detection (v4.9.110) -- a new `_looks_like_domain_list_content()` check
+in `ingest_pipeline.py`, placed right after the binary check and before
+the ordinary text-reading path. Content-shape-based, not filename-based
+(same reasoning as US-29's own binary check): samples up to the first 50
+non-blank lines, and only treats the file as a domain list if EVERY one
+of them is a bare dotted-hostname token (`label.label...`, e.g.
+`1aofh7lcccs3i1dud6zm1vc2qb9.com`) with nothing else on the line -- no
+timestamp, no separator, no second token. Requiring every sampled line
+to match with zero exceptions is what makes this a safe, conservative
+signal: no real log format this app already supports has every single
+line be nothing but a bare dotted hostname, so a genuine log file
+(recognized or not) essentially cannot trigger a false positive. Fewer
+than 10 non-blank lines available (too small a sample to be confident)
+falls through to normal ingestion, unchanged.
+
+A file matching this shape is skipped entirely -- zero records created,
+same `IngestResult.error`-based messaging AddLogsView already shows for
+a skipped binary file ("Couldn't add \<filename\>: This file looks like a
+plain list of domain names (e.g. a threat-intel wordlist), not a log
+file with timestamped events -- skipped rather than importing every
+domain as an UNKNOWN-severity log line.").
+
+**Test coverage:** `tests/test_domain_list_detection.py` (8 new tests,
+including Gal's real uploaded file end-to-end) -- the real
+`zeus_dga_domains1.txt`-shaped content is skipped cleanly; content-shape
+detection works regardless of filename; a too-short sample and an
+ordinary text log are both left completely unaffected; a file with even
+one non-domain-shaped line among the sample is correctly NOT treated as
+a domain list (the conservative "every line must match" guard); a
+missing file still gets its own clear error, not a domain-list one.
+Full suite run twice back-to-back, 0 regressions.
+
+Full writeup: `claude/us-78-zeus-dga-domains-log-format-notes.md`.
+
+**Test steps:**
+1. `python -m pytest tests/test_domain_list_detection.py tests/test_binary_file_detection.py tests/test_ingest_pipeline.py tests/test_archive_ingest.py -v` -- all pass.
+2. `python -m pytest -q` (full suite) -- run twice back-to-back, 0 regressions.
+3. Manually: drag/browse a real domain-list file (e.g. Gal's
+   `zeus_dga_domains1.txt`) into Add Logs -- confirm it's skipped with a
+   clear status-bar message ("Couldn't add ... this file looks like a
+   plain list of domain names...") instead of importing 31,000
+   UNKNOWN-severity rows.
+4. Manually: import an ordinary, already-supported log file -- confirm
+   it's completely unaffected (imports normally, same as before this
+   change).
+5. Manually: import a real HDFS.npz (or any binary file) again --
+   confirm it still gets the binary-file skip message specifically, not
+   the new domain-list one (regression check for the check ordering).
+
+## v4.9.118 -- US-77: Log Explorer's default "latest" view no longer floods with fabricated timestamps; US-74 follow-up: http.log's real UNKNOWN-severity root cause found and fixed (2026-09-02)
+
+**US-77.** Gal, explicit report during a live multi-file bulk import:
+"its seems that the search in log explorer doesn't work correctly. It
+not return all latest stored loglines when the query line is * or
+empty." Confirmed against his own real logscan.log (the no-filter
+view's visible count stuck at 462-465 records while the true total grew
+by 165,000+ during the same few minutes) and his own screenshot (the
+visible rows were almost entirely "~ Inferred timestamp" noise).
+
+**Root cause:** `normalizer.py`'s pre-existing `timestamp_fallback`
+mechanism sets `timestamp` to ingestion wall-clock ("now") for any line
+that fails to parse its own timestamp -- a blank line, a reference
+file, or any currently-unsupported format (this session's live example:
+Snort's `alert.full`, see US-76). Since a fabricated "now" is by
+construction always the most recent value in the column, these rows
+permanently won every `ORDER BY timestamp DESC` ranking added by US-72,
+crowding out real content no matter how much of it was actually being
+imported at the same time. Not a US-72 regression to revert -- sorting
+by the log's own real event time remains correct for genuinely-parsed
+content, per Gal's own explicit US-72 choice; the bug is narrower than
+that.
+
+Presented to Gal as a real design/UX tradeoff (same convention as
+US-72 itself), three options. **Gal chose: "Exclude fallback rows from
+ranking."**
+
+**Fix:** a real, indexed `is_timestamp_fallback` column added to
+`log_records` (same proven pattern as US-54's `is_reference_file`:
+unconditional, cheap `ALTER TABLE` at `connect()`, with backfill and
+index build both staying lazy in a new `ensure_timestamp_fallback_
+index()`, kept in sync at insert time). Log Explorer's true no-filter
+default view now excludes `is_timestamp_fallback = 1` rows from both
+the ranked fetch and the true total; `records_for_detection()`
+(Issues/Alert Center clustering) and `timestamps_for_volume()`
+(Dashboard's volume/error-rate charts) get the same unconditional
+exclusion, so a burst of unsupported-format noise can no longer fake a
+volume spike or dominate issue clustering either.
+
+**Deliberately narrow scope**, after an initial broader attempt caused
+real regressions against already-shipped, already-tested behavior: the
+exclusion applies ONLY to the true no-filter branch (severities/
+sources/tags/since/until/query all empty) -- not to the below-cap
+severity/source-filtered branch, the free-text search branch, or the
+`severity:N/A OR severity:X` union-rewrite branch, since fallback rows
+there are exactly what an explicit tag/severity lookup is asking for,
+and excluding them upstream would have silently broken the existing
+`hidden_by_default_count` "real 0 results vs. fully-hidden page"
+honesty fix (2026-08-23) for `severity:N/A`-style queries. Fallback
+rows remain fully reachable everywhere via the existing "Inferred
+timestamp" tag checkbox.
+
+**One disclosed, real consequence of Gal's own chosen option, not a
+bug:** a file whose content is ENTIRELY unsupported-format/timestamp-
+less (every line fails a native timestamp parse) now shows 0 rows in
+Explorer's true default view, since there's no real content left in it
+to rank above the fallback rows. The content stays fully stored and
+fully reachable via the "Inferred timestamp" tag filter -- this is the
+direct, expected shape of "exclude fallback rows from ranking" at the
+extreme where ALL of a file's rows are fallback-tagged, not a partial
+or silent loss.
+
+**US-74 follow-up.** The original US-74 investigation (v4.9.117) tested
+`http.log`'s existing `zeek_http_data_row` parser (US-63) against two
+real samples that both happened to have only numeric `status_code`
+values -- both matched fine, so the gap Gal was actually seeing wasn't
+reproducible yet and was left open. Gal then uploaded the real file
+(`http1.log`) alongside a fresh screenshot showing UNKNOWN `http.log`
+rows whose Message column displayed raw, un-reconstructed tab-separated
+data instead of a readable sentence -- meaning these specific rows were
+failing format recognition ENTIRELY, not just landing on UNKNOWN
+severity. Confirmed directly against the real file (60 real data rows,
+still exactly the same 27 tab-separated fields as the already-supported
+shape): one row has `status_code = "-"`, Zeek's own real "unset field"
+marker, for a `GET` that never got any HTTP response at all. The
+existing pattern required `status_code` to be `\d+`-only, so this ONE
+field failing to match failed the WHOLE `$`-anchored line -- not just
+UNKNOWN severity, the entire row fell through to
+`format="unrecognized"` and rendered as raw tabs, exactly Gal's
+screenshot. **Fixed:** widened `status_code` to `\d+|-`. Confirmed
+against Gal's real file end-to-end: 60/60 data rows now parse as
+`zeek_http_data_row` (0 fall through to unrecognized); the one real
+`status_code = "-"` row stays UNKNOWN severity, deliberately not
+guessed. **Open design question, flagged for Gal, not decided here:**
+should a "no response at all" row map to something other than UNKNOWN
+(e.g. WARN, since no response often signals a blocked/dropped
+connection)?
+
+**Test coverage:** `tests/test_timestamp_fallback_index.py` (6 new
+tests), 5 new + 3 updated tests in `tests/test_search_service.py`, 3
+UI-level Log Explorer tests updated (`tests/test_add_logs.py`,
+`tests/test_spark_log4j_slash_timestamp_format.py`) to reflect the new
+default-view behavior, and 2 new tests in
+`tests/test_zeek_dns_http_files_notice_weird_log_format.py` for the
+`http.log` fix. Full suite: **1155 passed, 0 regressions**, run twice
+back-to-back.
+
+Full writeups: `claude/us-77-explorer-latest-view-timestamp-fallback-flooding-notes.md`, `claude/us-74-app-stats-http-log-unknown-severity-notes.md`.
+
+**Test steps:**
+1. `python -m pytest tests/test_timestamp_fallback_index.py tests/test_search_service.py tests/test_zeek_dns_http_files_notice_weird_log_format.py -v` -- all pass.
+2. `python -m pytest -q` (full suite) -- 1155 passed, run twice back-to-back.
+3. Manually, during a live bulk import mixing real timestamped content
+   with any unsupported/unrecognized-format files: confirm Log
+   Explorer's default (no-filter) "latest" view shows genuinely recent,
+   real content -- not stuck at a small, flat count while the true
+   total keeps climbing.
+4. Manually: check the "Inferred timestamp" tag filter in Log Explorer
+   -- confirm fallback rows (blank lines, reference files, unsupported
+   formats) are still fully visible there, just no longer dominating
+   the default view.
+5. Manually: import a real `http.log` (Zeek/Bro) containing at least
+   one request with no HTTP response at all -- confirm that row now
+   shows a readable message ("GET host/uri -> - - (0 bytes)") instead
+   of a raw tab-separated string, with UNKNOWN severity (not guessed).
+6. Manually: run a `severity:n/a or severity:unknown`-style query
+   against a database with real `no_native_severity`/`blank_line`-
+   tagged rows -- confirm the existing "Showing 0 of at least N" vs.
+   "N hidden by default" distinction (US-55/2026-08-23 fix) still works
+   correctly (regression check for the deliberately-narrowed US-77
+   scope).
+
+## v4.9.116 -- US-73 part 1+2: Log Explorer search and Alert Center evaluate are now genuinely non-blocking, no more nested-QEventLoop wait (2026-09-01)
+
+**Pushed to Gal's device 2026-09-01**, same day, after a fresh real py-spy
+dump showed his machine's main thread frozen inside the OLD, pre-fix
+`_run_search_uninstrumented` (confirmed that method no longer exists in the
+current code -- proof the dump was from the stale build still running
+locally, not a new/different bug) while an ingest thread held a WAL
+checkpoint lock. Gal confirmed the push ("Yes, push it now").
+
+**Trigger:** after reviewing two more real py-spy dumps against the ongoing
+US-72 WAL/lock-contention investigation (concluded: not a new bug, same
+already-tracked cost class), Gal declined further investment in that
+specific optimization question and instead named a broader, structural
+goal: **"I think for now its ok, we just need to make the UI responsive
+anytime with no relation to backend actions."** Asked how far to take that
+(full async rewrite everywhere / pilot the worst offenders first / just add
+visible progress feedback), Gal chose **"Pilot on the worst offenders
+first"** -- Explorer search and Alert Center evaluate, the two call sites
+that have caused every actual "Not Responding" freeze report in this
+project's history, converted to true async, verified thoroughly, with the
+remaining 7 identified blocking-wait sites (Explorer's context-lines/
+distinct-sources fetches, Dashboard's `_rebuild()`, Issues' `_rebuild()`,
+Alert Center's `_run_alert_action()`, the alert-rule-dialog save flow) left
+untouched for a separate decision later.
+
+**Root cause this whole design pattern shared:** throughout this codebase,
+a view method that needed a background SQL result blocked the CALLING
+method via a nested `QEventLoop` (`loop = QEventLoop(self); ...;
+loop.exec()`) until the worker's signal fired and called `loop.quit()`.
+This kept Qt's own event loop pumping -- repaints and input were never
+starved, so Windows never marked the window "(Not Responding)" -- but the
+method itself, and every caller of it, still didn't RETURN until the
+background work actually finished. That's a real, different problem from
+the freezes already fixed: a caller waiting on `_run_search()`/`_rebuild()`
+has no way to do anything else (show its own progress feedback, respond to
+a second user action, let a coalesced rerun happen without recursing) until
+the wait is over, no matter how responsive the window looks while it waits.
+
+**Fix, `explorer_view.py` (US-73 part 1):** `_run_search_uninstrumented()`
+renamed to `_start_search()` and rewritten to genuinely non-blocking --
+`SearchWorker`'s `finished_ok`/`query_error`/`error` signals now connect to
+completion handlers (`_on_ok`/`_on_query_error`/`_on_error`) that call the
+new shared `_finish_search()`, and `_start_search()` returns immediately
+after `worker.start()`, exactly the fire-and-forget `worker.finished.
+connect(worker.deleteLater)` idiom `add_logs_view.py`'s `IngestWorker` has
+always used. `_run_search()` itself is now a short trigger method: starts
+the search (or hands off to `_finish_search()` outright for the "nothing
+selected"/`:memory:` cases) and returns, every time -- the old 2026-08-25
+`while True:` loop (added specifically to stop a burst of filter changes
+from stacking multiple live nested QEventLoops, a real py-spy dump once
+caught SIX) is gone; there's no stack left for a rerun to pile onto, so
+`_finish_search()` just calls `_run_search()` again for a queued
+`_search_pending_rerun`, from a fresh Qt-signal-callback frame every time.
+`_fetch_distinct_sources()`/`_context_lines_records()` were deliberately
+NOT converted -- part of the deferred 7, still block via the original
+nested-QEventLoop pattern.
+
+**Correctness fix required by the conversion, `explorer_view.py`
+`_render_detail_once()`'s `_detail_render_generation` guard:** the
+2026-08-21 "stale context-lines render after a re-filter" fix relied on
+`_populate_table()` bumping this counter, which only worked because
+`_run_search()` used to block until `_populate_table()` had already run --
+guaranteeing a re-filter triggered from inside a context-lines lookup's own
+nested QEventLoop fully finished (bump included) before that lookup's stale
+-render check could run. Once search became async, that ordering guarantee
+broke: a fast context-lines lookup could finish, and its stale-render check
+run, BEFORE the search it raced against ever reached `_populate_table()` --
+confirmed by a real test failure (`test_row_click_still_in_flight_when_
+results_are_refiltered_never_shows_stale_detail`) that reproduced exactly
+this race once search went async. Fixed by ALSO bumping
+`_detail_render_generation` in `_run_search()` itself, the instant a new
+filter/search cycle is triggered (whether it starts immediately or only
+lands later via `_search_pending_rerun`) -- makes an in-flight render stale
+from the moment the user's intent changed, not from whenever new results
+happen to land, closing the race regardless of which finishes first. The
+original bump in `_populate_table()` stays too (redundant but harmless,
+and still what clears a now-dropped `_pending_detail_row`).
+
+**Fix, `alerts_view.py` (US-73 part 2):** the old `_rebuild()`'s `while
+True:` loop (2026-08-25, same fix/same reasoning as Explorer's, added
+after a py-spy dump caught this method one frame from Explorer's own
+six-deep pileup) and `_fetch_live_evaluation()`'s nested-QEventLoop wait
+are replaced by the same trigger/start/finish split: `_rebuild()` decides
+what to do (render placeholder, consume a seed, defer via
+`_rebuild_pending` if `_evaluating`/`_action_in_progress`, or call the new
+`_start_evaluate()`) and always returns immediately; `_start_evaluate()`
+kicks off `AlertsEvaluateWorker` (or runs the `:memory:` synchronous test
+path) and returns; `_finish_evaluate()` is the shared completion path --
+fires the (already-capped, see v4.9.114) OS notifications, renders the
+lists, clears `self._evaluating`, and loops back into a fresh `_rebuild()`
+if `_rebuild_pending` was set while it ran. Every existing reentrancy
+guard -- `self._evaluating` (v4.9.37, stops a second concurrent
+`AlertsEvaluateWorker` from ever starting and racing the first one's
+writes), `self._action_in_progress` (v4.9.73, defers a rebuild while an
+Acknowledge/Resolve action is in flight) -- is unchanged in what it
+guards, only in how the method it guards waits (or, now, doesn't wait) for
+the work it starts. **`_run_alert_action()` itself was NOT converted** --
+part of the deferred 7; Alert Center's Acknowledge/Resolve click still
+blocks the caller until the write actually completes, via the original
+nested-QEventLoop pattern, and its `finally` block's `self._rebuild()`
+call (draining a deferred rebuild) is now fire-and-forget rather than a
+call that used to block the whole action handler until a live evaluate()
+pass finished too.
+
+**Test coverage:** `test_explorer_filters.py` -- 15 of 55 tests needed
+updating for the new async completion timing (a new `_wait_for_search()`
+helper, `qtbot.waitUntil(lambda: not explorer._search_in_flight, ...)`,
+inserted between each test's trigger and its assertions on
+`_rows`/`results_table`/`match_count_label`/etc.); one test whose entire
+premise (counting Python call-stack depth to prove the old recursive-
+rerun bug was fixed) is now structurally moot was replaced with two direct
+tests of `_finish_search()`'s pending-rerun loop-back mechanism instead.
+All 55 tests pass, confirmed stable across multiple consecutive runs.
+`test_alerts_view.py` -- same shape, 15 of 48 tests needed a new
+`_wait_for_rebuild()` helper (`qtbot.waitUntil(lambda: not view._
+evaluating, ...)`), and the same stack-depth test was replaced with two
+direct `_finish_evaluate()` pending-rebuild tests. All 48 tests pass,
+confirmed stable across 5 consecutive runs. `search_worker.py`'s and
+`alerts_evaluate_worker.py`'s module docstrings updated to describe the
+new async consumption pattern -- neither worker's own code changed at all,
+only how each is waited on.
+
+**Full suite: 1113 passed, 0 regressions** (confirmed twice back-to-back,
+~8m40s each run).
+
+**Manual test steps:**
+1. Run `pytest tests/test_explorer_filters.py -v` -- expect all 55 tests
+   to PASS.
+2. Run `pytest tests/test_alerts_view.py -v` -- expect all 48 tests to
+   PASS.
+3. Run the full suite, `pytest tests/ -q` -- expect **1113 passed, 0
+   failed**.
+4. Manually, against a large real database: type a broad query (e.g.
+   `error or skybox`) into Log Explorer's search box and, WHILE it's still
+   running, try scrolling the results table, resizing the window, or
+   typing in the filter box -- confirm the window stays fully interactive
+   (not just "not frozen", but genuinely responsive to new input) the
+   whole time, and the "Searching…" indicator is replaced with real
+   results once the query actually finishes.
+5. Manually: click a row to open its Record Detail panel, then
+   immediately change a filter (before the context-lines lookup for that
+   row would have finished) -- confirm the panel never shows stale
+   content for a row that's no longer in the current results (this is
+   the exact race `_detail_render_generation`'s new earlier bump fixes).
+6. Manually, during a large batch import (several files queued): watch
+   Alert Center -- confirm the active/history lists keep updating live as
+   each file's `resultsChanged` fires, with no UI freeze, and that
+   clicking Acknowledge/Resolve on an alert still works normally
+   throughout.
+7. Manually: with Alert Center open and a live import running, click
+   Acknowledge on one alert, then immediately click Resolve on a
+   different one -- confirm both complete correctly and the lists end up
+   showing the correct final state (this exercises
+   `self._action_in_progress` still correctly deferring a reentrant
+   evaluate pass under the new async wiring).
+
+## v4.9.117 -- US-74/US-75: six more real log formats no longer show UNKNOWN severity (app_stats.log, smtp.log, ssh.log, tunnel.log, signatures.log, ftp.log) (2026-09-01)
+
+**Not yet pushed to Gal's device** -- built, tested, and documented, awaiting
+a fresh explicit go-ahead for this specific delivery (the v4.9.116 push
+already consumed the prior one).
+
+**Trigger (US-74):** a Log Explorer screenshot (v4.9.115) showing a query
+`severity:unknown or severity:n/a or severity:trace or severity:error`
+returning 16 matches, all UNKNOWN, all sourced from `app_stats.log` or
+`http.log`. Per Gal: "Please open new US to add support for logs format
+parsing of severities of app_stats.log and http.log."
+
+**Trigger (US-75):** while investigating US-74, two batches of real Zeek
+`.log.gz` files arrived with no accompanying text (smtp/signatures/tunnel/
+ssl/ssh, then ssl/ssh/smtp/signatures/ftp/dns). Rather than silently fold
+unrequested formats into US-74's scope, asked Gal directly whether to open
+a separate US for the rest -- confirmed twice: "yes please open US for
+every format that we don't support yet."
+
+**Investigation, US-74:** `http.log` turned out to already be fully
+supported (`zeek_http_data_row`, US-63) -- confirmed against two
+independent real samples with varied real status codes (200/301/404/500/
+302), both matching the existing 27-field pattern and existing
+status-code-based severity mapping exactly. The real root cause of Gal's
+own currently-loaded http.log rows showing UNKNOWN remains unresolved
+(the newly-uploaded sample has different, older epoch timestamps than the
+screenshot's UNKNOWN rows, so it can't be proven to be the same file) --
+flagged for follow-up if Gal can share that specific file. `app_stats.log`
+had no parser at all: confirmed via real, complete files
+(`app_stats.log`/`app_stats1.log`, identical) to be Zeek/Bro 2.2's
+`misc/app-stats` script output (`ts, ts_delta, app, uniq_hosts, hits,
+bytes`), independently cross-confirmed via a real `loaded_scripts.log`
+from the same capture listing the exact app-stats plugin set (facebook/
+gmail/google/netflix/pandora/youtube).
+
+**Investigation, US-75:** five more real, complete Zeek log files were
+decompressed and read in full: `smtp.log` (25 fields, 194 rows), `ssh.log`
+(15 fields, 7,143 rows), `tunnel.log` (8 fields, 280 rows),
+`signatures.log` (11 fields, 1 row), `ftp.log` (19 fields, 5,796 rows).
+Unlike every other Zeek format already supported, none of these five carry
+the usual `#separator`/`#fields`/`#types` header/footer at all -- pure
+tab-separated data rows only, confirmed against each complete real file.
+Field names for all five come from Zeek's own documented, versioned
+schema for this era (2012-2014, matching app_stats.log/loaded_scripts.log),
+cross-checked field-by-field against real content (status/reply codes,
+real command tokens, a real bool, a real enum) wherever a column's real
+values could only make sense in one position.
+
+**Real bug found and fixed, not just a missing format:** two of the five
+new formats collided with existing, already-shipped Zeek patterns that
+happen to share the same real field count and use fully generic groups --
+`tunnel.log` (8 fields) with `zeek_modbus_data_row` (US-27, also 8), and
+`ftp.log` (19 fields) with `zeek_ssl_data_row` (US-68, also 19). Confirmed
+directly against Gal's complete real files: every real tunnel.log/ftp.log
+row was being silently mis-matched as modbus/ssl before this fix. Fixed by
+reordering the new, already-correctly-anchored `zeek_tunnel_data_row`/
+`zeek_ftp_data_row` patterns ahead of `zeek_modbus_data_row` in
+`LOG_FORMATS` -- deliberately without touching either already-shipped
+pattern's own regex. Verified safe in both directions: every real
+tunnel.log/ftp.log row now reaches its own new format, and every real
+modbus.log/ssl.log row still correctly reaches its own original format (0
+newly intercepted either way).
+
+**Severity mappings added** (see `_vendored_parsers.py`'s and
+`normalizer.py`'s own US-74/US-75 writeups for the full real-evidence
+backing each):
+- `app_stats.log`: always INFO -- a periodic traffic-volume tally, no
+  success/failure concept exists in this format at all.
+- `smtp.log`: `last_reply`'s leading SMTP reply code, same 2xx/4xx/5xx
+  bucket shape as `http.log`'s `status_code` -- 2xx (real, evidenced:
+  221/250) -> INFO, 4xx (documented, not yet evidenced in this real data)
+  -> WARN, 5xx (real, evidenced: 502/503) -> ERROR.
+- `ssh.log`: `status` -- "failure" (real, evidenced) -> WARN,
+  "undetermined" (real, evidenced) and "success" (documented, not yet
+  evidenced) -> INFO.
+- `tunnel.log`: `action` -- "Tunnel::DISCOVER"/"Tunnel::CLOSE" (both real,
+  evidenced) -> INFO, "Tunnel::EXPIRE" (documented, not yet evidenced) ->
+  WARN.
+- `signatures.log`: every row is, by definition, an already-matched
+  signature (same "no truly-nothing-happened value" floor as
+  `notice.log`) -- WARN floor for every `note` value, "Multiple_Sig_
+  Responders" (documented, not yet evidenced) escalated to ERROR.
+- `ftp.log`: `reply_code`, same bucket shape as smtp.log/http.log --
+  2xx/3xx (real, evidenced: 200/226/227/230) -> INFO, 4xx (real,
+  evidenced: 421) -> WARN, 5xx (real, evidenced: 500/530/550) -> ERROR.
+
+**Test coverage:** two new test files, 26 new tests, all passing --
+`tests/test_zeek_app_stats_log_format.py` (US-74) and
+`tests/test_zeek_smtp_ssh_tunnel_signatures_ftp_log_format.py` (US-75,
+including explicit regression tests confirming `modbus.log`/`ssl.log`
+still parse correctly after the collision-reorder fix). Full suite: 1139
+passed, 0 regressions, confirmed twice back-to-back.
+
+**Test steps:**
+1. `python -m pytest tests/test_zeek_app_stats_log_format.py tests/test_zeek_smtp_ssh_tunnel_signatures_ftp_log_format.py -v` -- all 26 pass.
+2. `python -m pytest -q` (full suite) -- 1139 passed, run twice back-to-back.
+3. Manually: import a real `app_stats.log` -- confirm every row shows
+   severity INFO (not UNKNOWN) and a readable message ("app-stats google:
+   1 hosts, 1 hits, 11330 bytes (interval=900.0s)").
+4. Manually: import a real `smtp.log`/`ftp.log` -- confirm rows with a
+   2xx/success reply show INFO, and rows with a 5xx/failure reply show
+   ERROR.
+5. Manually: import a real `tunnel.log` -- confirm DISCOVER/CLOSE rows
+   show INFO, not UNKNOWN.
+6. Manually: import a real `ssh.log` -- confirm "failure"-status rows show
+   WARN and "undetermined"-status rows show INFO.
+7. Manually: import a real `signatures.log` -- confirm the row shows WARN
+   (or higher), never UNKNOWN, with the real `event_msg` visible in the
+   message column.
+8. Manually: re-import a real `modbus.log` and `ssl.log` (already-shipped
+   formats) -- confirm both still parse and classify exactly as before
+   (regression check for the collision-reorder fix).
+
+## v4.9.115 -- US-72: Log Explorer's "latest 2000" default view now sorts by the log's own timestamp, not import time (2026-08-31)
+
+**Pushed to Gal's device (`C:\Dev\Claude_Log_Scan_Project`) 2026-08-31**,
+per his explicit "please update my env when the build is ready and
+update me when its ready please" -- delivered together with v4.9.112
+(QComboBox), v4.9.113 (US-70), and v4.9.114 (US-71) in one archive
+covering the full current source tree (`logscan_desktop_app/`, `tests/`,
+`docs/`, `README.md`, `requirements.txt`, `pytest.ini`), since all four
+were already built/tested/documented and awaiting a single go-ahead.
+Verified post-extraction: `__version__`/`__build_date__` read
+`4.9.115`/`2026-08-31` in the extracted `logscan_desktop_app/__init__.py`
+on his machine, the new `ORDER BY ... timestamp DESC` sites are present
+in `search_service.py` (8 occurrences), `_MAX_OS_NOTIFICATIONS_PER_
+REBUILD = 5` is present in `alerts_view.py`, and the new `QComboBox`
+rules are present in `theme.py`.
+
+Gal, explicit request, with real evidence: two of his own screenshots of
+Log Explorer's default (no-filter) "show everything" view, taken minutes
+apart during a bulk historical-import session, showed wildly different
+result sets from two different eras (2015-12-13 vs 2016-10-06). **"Please
+open new bug to fix search to be consistent and return always the latest
+2000 logs lines."**
+
+**Root cause, confirmed from the code and real evidence, not guessed:**
+Log Explorer's default/search ordering has ALWAYS sorted by
+`ingested_at` (the row's DB-insertion wall-clock time), never by the
+log's own embedded `timestamp` (event time) -- a deliberate historical
+design choice (see `schema.py`'s `_DDL` comment on the `ingested_at`
+column). That choice went stale once `normalizer.py`'s `normalize()`
+started always falling back to `timestamp = detected_at` (tagged
+`"timestamp_fallback"`) when a line's own timestamp text doesn't parse --
+`timestamp` is effectively never NULL for newly-ingested records anymore,
+so there was no longer a good reason to prefer `ingested_at`. For a live
+single-system tail, `ingested_at` ≈ `timestamp`, so this never showed up
+in earlier testing -- but Gal's current workflow is bulk-importing dozens
+of old historical HDFS sample files with unrelated embedded date ranges
+(2015 vs 2016), so "latest 2000 by `ingested_at`" kept jumping to
+whichever FILE was currently mid-import, regardless of what's actually
+newest in the log content. Confirmed directly by correlating the two
+screenshots' exact match counts (10,024,446 then 10,164,446) against
+Gal's real `logscan.log`, whose `search:` lines straddle
+`hadoop-hdfs-secondarynamenode-mesos-01.log` finishing ingestion.
+
+**Performance verified, not assumed:** a 2M-row synthetic SQLite
+benchmark confirmed `EXPLAIN QUERY PLAN` for `ORDER BY timestamp DESC
+LIMIT 2000` (no WHERE) uses `idx_log_records_timestamp` and is exactly as
+fast (~11ms) as the old `ingested_at` version -- no performance
+regression. `time_bounds()` (the "Last 1 hour"/"Last 24 hours" presets,
+pre-existing, unrelated to this fix) already sorts by `timestamp` for
+exactly this same reason ("the histogram is about when things happened in
+the logs, not when LogScan happened to read them") -- strong precedent
+for this fix's direction.
+
+Before implementing, since this is a real design/UX tradeoff (not an
+unambiguous bug -- "latest" could reasonably mean either thing), Gal was
+asked directly how "latest" should be defined; he chose **"Sort by the
+log's own Timestamp"**.
+
+**Fix, in `search_service.py`:** every "exact order" query path that
+promises most-recent-first now sorts by `timestamp DESC` instead of
+`ingested_at DESC`: `_search()`'s no-filter default branch, its below-cap
+filtered branch, its free-text/window-function (`COUNT(*) OVER()`)
+branch, `_union_severity_search()`'s below-cap fetch branch, and (for
+consistency with what Log Explorer now shows) `records_for_detection()`
+(Issues/Alert Center clustering) and `timestamps_for_volume()`
+(Dashboard's volume/error-rate widgets) -- both already documented as
+"same ordering as search()'s no-filter case". A new self-healing
+`ensure_timestamp_index(self.store.connection)` call was added to each of
+these three methods (mirroring the existing `ensure_absence_alert_index()`
+self-heal pattern in `latest_ingested_at_by_source()`): `idx_log_records_
+timestamp` is normally already built proactively at startup by
+`StartupDetectionWorker`, but this guarantees a real index-driven sort
+even on a search that runs before that background build finishes, or
+against an older database file -- instead of silently falling back to a
+full-table-scan-and-blocking-sort freeze, exactly the freeze-bug class
+this whole area of the app has repeatedly hit.
+
+**Deliberately NOT changed** (each for its own documented reason):
+`_bounded_rows()` (the broad/capped-query approximate-recency path -- its
+inner window bounds by `rowid DESC`, an ingestion-order proxy; changing
+only its outer sort would be inconsistent without also redesigning the
+inner window, and this is real, separate, deeper work, not started here);
+`latest_ingested_at_by_source()` (US-16 Absence/silence alert rule --
+semantically about real-world activity staleness, must stay
+`ingested_at`-based); the retention/deletion age cutoff in `store.py`
+(unrelated to search ordering).
+
+7 new tests in `tests/test_search_service.py`, including one that
+reproduces Gal's exact bug shape directly: a record with an OLDER
+`timestamp` but NEWER `ingested_at` must NOT outrank one with a NEWER
+`timestamp` but OLDER `ingested_at` -- checked across the unfiltered,
+filtered, free-text, and union-severity-rewrite search paths, plus
+`records_for_detection()` and `timestamps_for_volume()`, plus a dedicated
+self-heal integration test confirming `_search()` actually builds the
+index when missing and the query plan actually uses it. 4 pre-existing
+tests that counted exact SQL statement counts via `set_trace_callback`
+were updated to also exclude the new self-heal statements from that
+count (the same treatment already given to FTS5's own internal
+`"--"`-prefixed statements) -- they're testing "how many queries does
+the search itself issue", not "did the self-heal check also run".
+
+**Full suite: 1111 passed, 0 regressions** (confirmed twice back-to-back).
+Version bumped to 4.9.115.
+
+**Manual test steps:**
+1. Run `pytest tests/test_search_service.py -v` -- expect all 132 tests
+   to PASS, including the 7 new `..._logs_own_timestamp...`/
+   `..._self_heal...` tests.
+2. Run the full suite, `pytest tests/ -q` -- expect **1111 passed, 0
+   failed**.
+3. Manually: bulk-import several old historical log files with different
+   embedded date ranges (e.g. a 2015 file and a 2016 file), letting them
+   import one after another. With no filters applied, confirm Log
+   Explorer's default view consistently shows the records with the
+   NEWEST log-content timestamps first, regardless of which file most
+   recently finished importing -- it should NOT jump between eras
+   depending on import order/timing.
+4. Manually: apply a severity filter (e.g. `severity:ERROR`) during the
+   same kind of bulk import and confirm the filtered results are also
+   ordered by the log's own timestamp, most recent first.
+5. Manually: run a free-text search (e.g. a word that appears in both the
+   2015 and 2016 files) and confirm the free-text results are also
+   ordered by the log's own timestamp.
+6. Manually: check Issues and the Overview Dashboard's "volume over
+   time"/"error rate trend" widgets after the same bulk import -- confirm
+   they're consistent with what Log Explorer now shows (most-recent-by-
+   log-content-timestamp), not still jumping around by import order.
+7. Manually: confirm the "Last 1 hour"/"Last 24 hours"/"Last 7 days" time
+   presets still work exactly as before (unrelated to this fix,
+   unaffected).
+
+## v4.9.114 -- Alert Center UI freeze, part 3: a burst of new alerts fired an unbounded storm of native OS toast notifications (2026-08-31)
+
+**Pushed to Gal's device 2026-08-31**, delivered together with
+v4.9.112/113/115 in one archive once he gave the go-ahead -- see
+v4.9.115's own entry above for the delivery/verification details.
+
+Gal, mid-session, unprompted: a real screenshot, "LogScan v4.9.111 (Not
+Responding)", "Issues (5985)", "Alert Center (466)", plus a real
+`py-spy dump --pid`. The MAIN thread (not a background worker) was caught
+stuck at:
+```
+notify_alert (notifications.py:115)
+<- _rebuild (alerts_view.py:469)
+<- add_result (ingested_store.py:77)
+<- _finish_file (add_logs_view.py:693)
+<- _on_worker_finished (add_logs_view.py:479)
+```
+
+**Root cause, confirmed from the code:** `notifications.py`'s
+`notify_alert()` calls `QSystemTrayIcon.showMessage()` -- a real,
+synchronous call into the Windows shell's native toast-notification API,
+despite its "fire and forget"-sounding name; there is no async path here
+at all. `alerts_view.py`'s `_rebuild()` had a `for alert in newly_created:
+notify_alert(...)` loop with NO cap, and `alert_service.py`'s
+`_evaluate_new_error_type()` creates one new alert per distinct US-09
+clustering signature that's never alerted before, ALSO with no cap of its
+own -- so the first New-Error-Type evaluation against a big, freshly
+imported batch with many distinct error signatures (exactly what Gal's
+real "Issues (5985)" count shows) can hand this loop hundreds of alerts
+at once. Hundreds of consecutive synchronous native OS calls on the main
+thread, with no `processEvents()` anywhere in between to let Windows'
+event loop breathe, is a real, sustained freeze -- matching the evidence
+precisely (the background ingest worker thread was independently caught
+idle in the very same dump, blocked behind the same main-thread
+monopoly).
+
+This is the THIRD, separate Alert Center freeze root cause found this way
+in this codebase (see the two already-documented ones directly above
+`_MAX_OS_NOTIFICATIONS_PER_REBUILD`'s own comment in `alerts_view.py`:
+the 2026-08-23 unbounded-widget-rendering fix, and this project's
+long-running Absence-rule query series) -- each a genuinely different
+mechanism behind the same "(Not Responding)" symptom, not a repeat of an
+old bug.
+
+**Fix:** new `_MAX_OS_NOTIFICATIONS_PER_REBUILD = 5` in `alerts_view.py`.
+`_rebuild()` now fires at most 5 individual native toasts per evaluate()
+cycle, plus exactly one extra summary toast ("More new alerts -- N more
+new alert(s) were created -- see Alert Center for the full list.") when
+the burst was larger, and logs a WARNING with the real numbers. This
+changes NOTHING about which alerts exist or are shown in-app --
+`_render_lists()`, called right after this loop, still renders every real
+alert exactly as before (Alert Center's header count is still the real
+total); only how many separate native OS popups fire in one burst is
+bounded. 5 chosen deliberately low: nobody reads more than a handful of
+popup toasts appearing back to back anyway, so this is not a meaningful
+loss of the notification feature's real purpose.
+
+5 new tests in `tests/test_alerts_view.py` (a monkeypatched
+`alert_service.evaluate()` simulates the burst directly, rather than
+constructing hundreds of real distinct clustering signatures): a 300-alert
+burst caps at exactly 5 individual + 1 summary toast (never 300 real
+native calls), the exact-boundary case (exactly 5 new alerts) fires no
+summary at all, a small burst well under the cap still notifies every
+alert individually with no summary, and the warning log line fires with
+the real counts. **Full suite: 1104 passed, 0 regressions.** Version
+bumped to 4.9.114.
+
+**Manual test steps:**
+1. Run `pytest tests/test_alerts_view.py -v` -- expect all 47 tests to
+   PASS, including the 5 new `..._notifications...`/`..._burst...` tests.
+2. Run the full suite, `pytest tests/ -q` -- expect **1104 passed, 0
+   failed**.
+3. Manually, on Windows with a real system tray available: import a large
+   batch of files with many distinct new error signatures (enough to
+   trigger the New Error Type rule for well over 5 of them at once) --
+   confirm the app stays fully responsive throughout (no "(Not
+   Responding)" in the title bar), you see at most a handful of
+   individual toast popups plus one "More new alerts" summary toast, and
+   Alert Center's own list still shows every one of the real new alerts
+   (the cap only affects OS popups, never the in-app list).
+4. Manually: check `logscan.log` after such an import for a line like
+   `Alerts: N new alert(s) created in one evaluate() cycle -- capped
+   native OS notifications at 5, M more suppressed` -- confirm the
+   numbers match what actually happened.
+5. Manually: import a file that creates only 1-4 new alerts (a small,
+   normal case) -- confirm every one still gets its own individual toast
+   and there is no "More new alerts" summary toast (nothing was actually
+   suppressed).
+
+## v4.9.113 -- US-70: cross-path duplicate CONTENT detection, with an interactive per-file prompt (2026-08-31)
+
+**Pushed to Gal's device 2026-08-31**, delivered together with
+v4.9.112/114/115 in one archive once he gave the go-ahead -- see
+v4.9.115's own entry above for the delivery/verification details.
+
+Per Gal, testing v4.9.111 by dropping a batch of his own real sample
+files: "Please open a bug for fixing duplications files parsing when the
+same file import from different path logscan reimport and reparse it."
+Backed by a real `logscan.log` and Add Logs screenshot showing two real
+pairs imported minutes apart, each with identical byte size and record
+count: `network_log_samples.txt`/`network_log_samples (1).txt` (1367
+bytes, 16 records each) and `abnormal_label.txt`/`abnormal_label(1).txt`
+(2265 bytes, 76 records each) -- the classic Windows/browser "keep both"
+duplicate-download naming pattern, each parsed completely independently.
+
+**Confirmed as a distinct bug from the already-resolved US-64** (the SAME
+physical file reached via two differently-*spelled* paths to the
+identical location -- fixed by `_fingerprint_key()` path normalization).
+This is two genuinely different path strings, once normalized, that
+happen to hold identical bytes -- nothing in the codebase had ever
+compared file content ACROSS two different paths; both the skip-unchanged
+check (keyed on path) and the per-record id (`file_path` baked directly
+in) treat "source identity" as "path identity."
+
+**Scope, confirmed directly with Gal** (three questions, plus one
+follow-up): (1) match on an exact whole-file content hash (reusing the
+existing `hash_file_contents()`); (2) once found, ASK the user every time
+via a real interactive prompt -- never silently skip, never silently
+import; (3) the match must also require the same size and the same base
+name -- loosened, per Gal's explicit follow-up answer, to ignore a
+Windows/browser " (1)"/"(1)"-style duplicate-download suffix, since a
+literal exact-filename requirement would have missed both of his own real
+examples.
+
+**Implementation:** `search_service.py` gets `_normalized_basename()`
+(strips a trailing " (1)"/"(1)"-style suffix before comparing names) and
+two new `SearchService` methods, deliberately split cheap-first:
+`find_cross_path_duplicate_candidates()` is a pure SQL lookup against the
+existing `ingested_files` table (same size, same normalized base name, a
+different path, a recorded content hash) that never touches the new
+file's own bytes -- so it costs nothing extra for the common case of no
+match at all. `find_cross_path_duplicate()` only pays the real cost of
+hashing the new file when a plausible candidate already exists, then
+confirms with an exact hash comparison before ever reporting a duplicate.
+`add_logs_view.py`'s `ingest_paths()` calls this right after the existing
+same-path skip-unchanged check; on a real cross-path match, a
+`QMessageBox.question()` prompt (same established pattern as
+`alert_rules_dialog.py`'s delete confirmation) names both files and asks
+before queuing -- Yes imports it normally, No skips it with a visible
+"duplicate content of \<other file\>" recent-list entry, exactly
+mirroring the existing already-imported skip UX.
+
+16 new tests: 11 in `tests/test_search_service.py` (the cheap-candidates
+lookup in isolation -- size/name/hash-presence/self-exclusion filtering,
+all pure SQL, no real files needed -- plus full real-file round trips:
+matches confirmed via real content hashing, both real duplicate-suffix
+shapes from Gal's own examples, a same-size/same-name-but-genuinely-
+different-content false positive correctly rejected, and an unreadable
+source file safely treated as "can't verify, don't flag"), 5 in
+`tests/test_add_logs.py` (the real UI wiring end to end: the prompt fires
+exactly once for a real cross-path duplicate, Yes imports it and its
+records really land in `SearchService`, No skips it with the expected
+recent-list entry, two genuinely unrelated files never trigger the
+prompt at all, and -- the real false-positive this design specifically
+guards against -- same size and same base name but genuinely different
+content also never triggers it). **Full suite: 1104 passed, 0
+regressions** (search_service + add_logs new tests run standalone first,
+then the full suite). Version bumped to 4.9.113.
+
+**Manual test steps:**
+1. Run `pytest tests/test_search_service.py -k cross_path_duplicate -v`
+   -- expect all 11 tests to PASS.
+2. Run `pytest tests/test_add_logs.py -k duplicate -v` -- expect all 5
+   tests to PASS (note: the "same name and size but different content"
+   test doesn't match `-k duplicate` by name -- run
+   `pytest tests/test_add_logs.py -v` for the full file if you want to
+   confirm that one specifically too).
+3. Run the full suite, `pytest tests/ -q` -- expect **1104 passed, 0
+   failed**.
+4. Manually: import a real file via Add Logs, let it finish, then save a
+   COPY of that exact same file under a different name in the same or a
+   different folder (or use Windows' own "Save As" / a browser's "keep
+   both" \" (1)\" download) and drop that copy into Add Logs -- confirm a
+   dialog appears naming both files and asking whether to import it
+   anyway.
+5. Manually: click "No" on that dialog -- confirm the file is skipped, no
+   new records appear in Log Explorer for it, and the recent list shows a
+   "duplicate content of \<original filename\>" entry for it.
+6. Manually: repeat step 4, but click "Yes" this time -- confirm the file
+   imports completely normally, its records DO appear in Log Explorer
+   (imported twice, as explicitly requested).
+7. Manually: drop two genuinely different, unrelated files -- confirm
+   neither ever triggers this dialog.
+
+## v4.9.112 -- QComboBox (Time range preset, Alert rule type) rendered with a near-black popup background (2026-08-31)
+
+**Pushed to Gal's device 2026-08-31**, delivered together with
+v4.9.113/114/115 in one archive once he gave the go-ahead -- see
+v4.9.115's own entry above for the delivery/verification details.
+
+Per Gal, with a real screenshot of Log Explorer's "Time range" preset
+dropdown (a `QComboBox`) open: "Please open new bug to fix the black
+background in the date and time picker" -- the popup listing "All
+time"/"Last 1 hour"/"Last 24 hours"/"Last 7 days" rendered on a
+near-black background with barely-visible text.
+
+**Root cause, confirmed from the code:** the exact same bug class this
+file has already hit and fixed for QLineEdit, QScrollArea,
+QTableCornerButton, QScrollBar, QDialog, and QSplitter -- an unstyled
+Qt widget silently falls back to the OS/Qt default dark palette instead
+of this app's light theme. `theme.py`'s `build_stylesheet()` had never
+included a `QComboBox` rule at all. `grep` confirms exactly two real
+`QComboBox` widgets exist anywhere in the app: `explorer_view.py`'s
+`time_preset_combo` (the one in Gal's screenshot) and
+`alert_rules_dialog.py`'s `type_combo` -- both share this one app-wide
+stylesheet rule, so neither needed its own separate fix.
+
+**Fix, with one extra technical wrinkle beyond the usual pattern:** a
+`QComboBox`'s open popup is a genuinely separate top-level Qt widget,
+not a plain stylesheet-inheriting child of the closed box -- styling
+only the closed box (as a first attempt easily could) would have left
+the actual reported bug (the open dropdown) exactly as black as before.
+The fix adds two rule blocks: `QComboBox { ... }` for the closed box
+(white background, dark text, themed border/focus/disabled states) and
+a separate `QComboBox QAbstractItemView { ... }` selector specifically
+for the popup list (white background, dark text, the theme's light
+selection-highlight color) -- both wired to the same `ACCENT` constant
+every other themed control already uses.
+
+5 new tests in `tests/test_theme.py`, including
+`test_combobox_popup_is_styled_via_its_own_selector`, which asserts the
+`QComboBox QAbstractItemView` selector specifically is present (not
+just `QComboBox {`) -- the actual regression this bug was about, so a
+future edit can't silently drop the popup-specific rule and reintroduce
+this exact bug while the closed box still looks fine. **1084 tests
+total, 0 regressions** (full suite re-run clean).
+
+**Manual test steps:**
+1. Run `pytest tests/test_theme.py -v` -- expect all 5 tests to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect **1084 passed, 0
+   failed**.
+3. Manually: open Log Explorer, click the "Time range" preset dropdown
+   -- confirm the open popup shows a white background with dark,
+   readable text for every option, not a near-black background.
+4. Manually: open Alert Center -> the rule-creation dialog -> the rule
+   type dropdown -- confirm the same (this widget shares the identical
+   fix, so it should never have shown the bug visibly, but confirm
+   anyway since it's the second real instance in the app).
+5. Manually: change the app's font scale (A-/A+ in Settings, if
+   available) and re-check both dropdowns -- confirm the fix holds at
+   every scale, not just the default.
+
+## v4.9.111 -- Alert Center UI freeze, part 2: the batched Absence-rule query itself needed a covering index (2026-08-31)
+
+**Pushed to Gal's device and verified there** (delivered together with
+v4.9.108-110 below in one v4.9.111 build, per his "please update my env
+and update when its ready"). His own follow-up `py-spy dump` + real
+`logscan.log` confirmed the fix working: `latest_ingested_at_by_source`
+dropped from 149.839s to 2.3-2.6s on his real database.
+
+v4.9.105 fixed the Absence/silence alert rule's N+1 query pattern (~1000
+sequential per-source queries collapsed into one batched `GROUP BY
+source` query). That fix was already on Gal's machine. He then sent a
+SECOND real `py-spy dump --pid` (twice, a few minutes apart -- the first
+showing the evaluation thread `(idle)` inside
+`latest_ingested_at_by_source`, the second showing it `(active)` at the
+exact same line) plus a fresh `logscan.log`, all pointing at the same
+place.
+
+**Root cause (from the real logscan.log):** `latest_ingested_at_by_
+source: 35 sources in 149.839s`, immediately followed by
+`AlertsEvaluateWorker: computed evaluate() in 186.283s` -- with NO
+concurrent ingest running at the time (confirmed: no `add_records`
+activity logged in the surrounding several minutes), so this was not
+lock contention, it was the single batched query itself being slow
+against his real ~6.8 million row table. Confirmed via `EXPLAIN QUERY
+PLAN` against a synthetic 3-million-row/35-source table built to the
+same shape: the existing `idx_log_records_source` index lets SQLite
+group by source without a separate sort, but `ingested_at` isn't in that
+index, so computing `MAX(ingested_at)` per group still needs a real
+table-row lookup for every row -- scattered, not sequential, disk
+access.
+
+**Fix:** new `ensure_absence_alert_index()` (`_vendored_storage/
+schema.py`) lazily builds a genuine covering index,
+`idx_log_records_source_ingested` on `(source, ingested_at)`, the same
+"never build a new index synchronously on the startup path" pattern as
+`idx_log_records_timestamp`/`idx_log_records_source_line` before it --
+built once, off the main thread, from `StartupDetectionWorker.run()`,
+plus defensively/self-healing from `latest_ingested_at_by_source()`
+itself. With the covering index, the same query plans as `SCAN
+log_records USING COVERING INDEX idx_log_records_source_ingested` --
+SQLite answers it entirely from the index, never touching the
+`log_records` table. Measured directly against the synthetic table:
+**3.151s before this index vs. 0.275s after (11.4x faster) in this
+sandbox alone** -- Gal's real machine, where the "before" cost was
+already 149.839s against a smaller table than his current one, stands
+to gain considerably more (this project's own recurring pattern: a
+sandbox SSD benchmark undersells the real disk-I/O savings on Gal's
+actual machine).
+
+6 new tests in `tests/test_absence_alert_index_lazy_build.py`: the index
+is never built by a plain `connect()`, `ensure_absence_alert_index()`
+builds it when missing, a second call is a cheap no-op (no re-issued
+`CREATE INDEX`), `EXPLAIN QUERY PLAN` confirms it's used as a genuine
+COVERING index (not just used), `latest_ingested_at_by_source()`
+self-heals by building the index itself if `StartupDetectionWorker`
+hasn't run yet, and a real-ingestion correctness check confirms the
+index changes nothing about the actual answer. **1079 tests total, 0
+regressions** (full suite re-run clean).
+
+**Manual test steps:**
+1. Run `pytest tests/test_absence_alert_index_lazy_build.py -v` --
+   expect all 6 tests to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect **1079 passed, 0
+   failed**.
+3. Manually, on a large existing database: delete/rename the `.db` file
+   so this is a fresh install, launch the app, wait for startup to
+   finish, then check the log for `ensure_absence_alert_index: built
+   idx_log_records_source_ingested in <N>s` -- confirm it appears once,
+   during startup (background thread), not later during an alert
+   evaluation cycle.
+4. Manually: with an Absence rule configured (no specific source) and a
+   large database already ingested, trigger an evaluation cycle (import
+   any new file) and check the log for `AlertsEvaluateWorker: computed
+   evaluate()` -- confirm it completes in well under a second once the
+   index exists, not the 150-200+ seconds seen before this fix.
+5. Manually, if `py-spy` is available: capture `py-spy dump --pid
+   <logscan pid>` while an evaluation cycle is running against a large
+   database -- confirm no thread is stuck inside
+   `latest_ingested_at_by_source`.
+
+## v4.9.110 -- HDFS.npz (and other binary files) now detected and skipped cleanly instead of force-decoded into garbled records (2026-08-31)
+
+**Pushed to Gal's device and verified there** (delivered as part of the
+v4.9.111 build).
+
+Gal's Log Explorer showed a real HDFS.npz (a numpy `.npz` archive --
+genuinely binary content) force-decoded into garbled pseudo-text rows.
+His own real `logscan.log` for that import showed: `Ingest starting:
+.../HDFS.npz (52907681 bytes)` -> `skipping one unstorable record ...
+Python int too large to convert to SQLite INTEGER` -> `retag_source_as_
+reference_file: tagged 11 row(s) for source='.../HDFS.npz'` -> `Import
+finished: .../HDFS.npz -- 12 records in 0.04s (1 warnings)`.
+
+**Root cause:** `watcher.py`'s file reader always opens every file as
+text -- there was no earlier "is this even text?" check anywhere in the
+pipeline, so a genuinely binary file gets decoded with UTF-8 replacement
+characters and its bytes get force-parsed as if they were log lines. One
+of the resulting "records" silently failed to store from an integer too
+large for SQLite, out of what was really raw binary bytes misread as a
+number.
+
+**Fix, per Gal's own explicit choice ("Detect and skip cleanly
+(recommended)"):** new `_looks_like_binary_content()`
+(`ingest_pipeline.py`) sniffs the first 8KB of a file for a NUL byte --
+the same real, mechanical signal `git`/`grep -I` use to call content
+binary -- wired into `ingest_file()` right after the archive/JSON-bundle/
+CSV-bundle dispatch checks (so real `.zip`/`.tar.gz`/`.gz` archives,
+whose own compressed bytes routinely contain NUL bytes too, still route
+correctly and are never wrongly skipped). A file that sniffs as binary
+is now skipped with a clear, explained error instead of producing any
+garbled or silently-dropped records.
+
+11 new tests in `tests/test_binary_file_detection.py`. Fixing this also
+exposed and fixed a real regression in a pre-existing test,
+`test_ingest_file_survives_a_transient_readline_oserror`
+(`tests/test_ingest_pipeline.py`): the new sniff's own `open()` call was
+intercepted by that test's `builtins.open` monkeypatch (built only to
+intercept `readline()` calls, not a context-manager-compatible open),
+first raising a `TypeError`, then -- after widening the sniff's
+exception handling -- silently consuming the test's "wrap only the
+first open()" bookkeeping before the real read ever ran. Fixed by
+widening `_looks_like_binary_content()`'s exception handling to `except
+Exception:` and rewriting the test's flakiness trigger from "first
+open() of this path" to "first real readline() call for this path".
+**1073 tests total at this point in the sequence.**
+
+**Manual test steps:**
+1. Run `pytest tests/test_binary_file_detection.py tests/test_ingest_pipeline.py -v`
+   -- expect all tests in both files to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect 0 regressions.
+3. Manually: add a real binary file (a `.npz`, image, or any file with a
+   NUL byte near the start) via Add Logs -- confirm it's reported as
+   skipped with a clear "looks like binary content" message, and that
+   zero garbled records appear in Log Explorer for that source.
+4. Manually: add a real `.zip`/`.tar.gz`/`.gz` archive containing real
+   text logs -- confirm it still imports normally (this fix must never
+   affect real supported archives).
+
+## v4.9.109 -- reference_file_sources streaming ingestion fix: unrecognized archive/bundle members now correctly retagged (2026-08-31)
+
+**Pushed to Gal's device and verified there** (delivered as part of the
+v4.9.111 build).
+
+**Root cause:** in `archive_ingest.py`/`json_bundle_ingest.py`/
+`csv_bundle_ingest.py`'s streaming (`on_chunk`-driven) member loops,
+`member_result.reference_file_sources` was populated from `first_source`
+-- a plain string captured in `ingest_pipeline.py`'s
+`_ingest_file_streaming()` BEFORE the caller's own per-chunk source
+rewrite ever runs -- so it always held the ephemeral temp-extraction
+path rather than the stable `<archive path>/<member>` (or `<archive
+path>::<member>`) identity the member's actually-stored records use.
+This made `SearchService.retag_source_as_reference_file()` always match
+0 rows for a fully-unrecognized archive/bundle member (e.g. a real
+README.md inside a zip) -- it silently failed to tag it, every time.
+
+**Fix:** new `_rewrite_reference_file_sources_for_member()` helper
+(same shape in all three files) rewrites `reference_file_sources` to the
+same stable identity the member's own records already use, before
+extending the accumulated list, for the streaming branch specifically.
+
+9 new tests (3 each in `tests/test_archive_ingest.py`,
+`tests/test_json_bundle_ingest.py`, `tests/test_csv_bundle_ingest.py`'s
+new `TestReferenceFileSourcesStreamingFix` classes) -- verified these
+tests actually catch the bug via a deliberate revert-then-restore cycle
+(2 of 3 failed against the reverted code with the exact expected
+ephemeral-tmp-path mismatch, then passed again once restored).
+
+**Manual test steps:**
+1. Run `pytest tests/test_archive_ingest.py tests/test_json_bundle_ingest.py tests/test_csv_bundle_ingest.py -v`
+   -- expect all tests in all three files to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect 0 regressions.
+3. Manually: add a `.zip`/JSON bundle/CSV bundle containing one member
+   in an unrecognized format (e.g. a plain README.md or prose notes
+   file) via Add Logs, using a file large enough to trigger streaming
+   ingestion -- confirm that member's records show the `reference_file`
+   tag in Log Explorer, same as a non-streamed (small) unrecognized
+   member already did.
+
+## v4.9.108 -- hdfs_block_anomaly_label: dedicated test coverage added (2026-08-31)
+
+**Pushed to Gal's device and verified there** (delivered as part of the
+v4.9.111 build; test-only change, no production code modified).
+
+Real evidence: Gal's uploaded `anomaly_label.csv` (575,062 lines, CRLF
+line endings, 16,838 real "Anomaly" rows, 558,223 real "Normal" rows,
+header `BlockId,Label`) -- the `hdfs_block_anomaly_label` format/
+severity/message logic was already correctly in place from earlier work
+(Normal -> INFO, Anomaly -> WARN), but had no dedicated test file of its
+own.
+
+12 new tests in `tests/test_hdfs_block_anomaly_label_format.py`, built
+directly from the real file's own header and CRLF line endings (not
+guessed): no record dropped, header stays unrecognized, data rows
+recognized, Normal -> INFO, Anomaly -> WARN (two independent real
+samples), message reconstruction, no-timestamp fallback, the file is no
+longer 100% `reference_file`-tagged, positive block IDs also match,
+malformed label/block-id stay unrecognized without crashing.
+
+**Manual test steps:**
+1. Run `pytest tests/test_hdfs_block_anomaly_label_format.py -v` --
+   expect all 12 tests to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect 0 regressions.
+
+## v4.9.107 -- Zeek/Bro loaded_scripts.log severity support (2026-08-31)
+
+Gal's Log Explorer showed real `loaded_scripts.log` rows (a real Bro 2.2
+loaded-scripts capture, script paths under
+`/usr/local/Cellar/bro/2.2/share/bro/...`) stuck at severity UNKNOWN,
+highlighted yellow in a screenshot, alongside: "Please add US to add
+support in loaded_scripts.log files."
+
+**Root cause:** `loaded_scripts.log` is a Zeek/Bro self-describing TSV
+log (same `#separator`/`#fields`/`#types`/etc. header framework as
+conn.log/modbus.log/dns.log, already handled since US-27/US-68's
+`zeek_modbus_meta_line`, which matches any of the 9 known directive
+keywords regardless of the real `#path` value -- confirmed directly:
+loaded_scripts.log's own header/footer lines already matched it before
+this fix, with no changes needed there). The gap was the DATA rows:
+`loaded_scripts.log` has only one real column (`#fields name`, a bare,
+sometimes-indented script file path) -- no tab-separated columns at all
+-- so none of the existing Zeek data-row patterns (all of which require
+literal `\t` characters) could ever match it. Every real row was
+falling straight through to `format="unrecognized"`/`severity=UNKNOWN`.
+
+**Real evidence:** Gal's own real `loaded_scripts.log` (259 total
+lines). Verified against the COMPLETE real file: 250 real data rows, 0
+exceptions -- every single one ends in `.bro`, every one starts with
+either `/` directly or 2/4/6/8/10 literal leading space characters
+(confirmed via `cat -A`: real spaces, not tabs) then `/` -- Zeek's own
+indentation convention for showing a script's position in the `@load`
+dependency chain. 0 tabs, 0 blank lines anywhere in the 250 data rows.
+
+**Fix:** new `zeek_loaded_scripts_data_row` format
+(`_vendored_parsers.py`), scoped specifically to an (optionally
+indented) absolute path ending in `.bro` -- not a bare "any indented
+line" catch-all, so it can't accidentally swallow an unrelated indented
+line in some other log file. Only `.bro` is evidenced (this is a real
+Bro 2.2 capture, predating the Bro->Zeek rename); newer Zeek's
+`.zeek`-suffixed scripts are explicitly NOT covered yet, same
+"don't guess past what's evidenced" precedent as this file's other
+not-yet-evidenced severity levels -- flagged to extend if/when Gal has
+a real newer-Zeek sample.
+
+- **Message:** no free-text message field (just the one bare path
+  column) -- `normalizer.py` builds a clean `"Loaded script: <path>"`
+  message, with the real indentation Zeek encoded surfaced as
+  `(depth=N)` rather than shown as raw leading whitespace or dropped.
+- **Severity:** Zeek has no severity concept for this log type at all --
+  no `level` group, and unlike this app's other Zeek formats there's no
+  other real field to derive one from either. A script's mere presence
+  in this file IS the entire signal, and it only ever means
+  "successfully loaded" -- same "unconditionally, safely inferable from
+  the format alone, not itself an error condition" reasoning already
+  established for `yarn_system_time_sync_note`'s own unconditional INFO
+  fallback. Every real row becomes INFO, never derived from message
+  content.
+
+Verified against the real pipeline before writing any test: all 9 real
+header/footer lines already matched `zeek_modbus_meta_line` (honestly
+UNKNOWN, unchanged); all 250 real data rows were confirmed UNMATCHED
+(`unrecognized`/UNKNOWN) before the fix, and correctly matched
+`zeek_loaded_scripts_data_row`/INFO after it -- re-run against Gal's
+real uploaded file post-fix: 250/250 data rows now INFO, 9/9 meta lines
+still honestly UNKNOWN, 0 records dropped.
+
+11 new tests in `tests/test_zeek_loaded_scripts_log_format.py`. **1041
+tests total.**
+
+**Manual test steps:**
+1. Run `pytest tests/test_zeek_loaded_scripts_log_format.py -v` --
+   expect all 11 tests to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect **1041 passed, 0
+   failed, 0 regressions**.
+3. Manually: add a real `loaded_scripts.log` file (a Zeek/Bro
+   loaded-scripts capture) as a log source -- confirm every script-path
+   row shows format `zeek_loaded_scripts_data_row` with severity
+   `INFO` (never `UNKNOWN`), and its Message column reads
+   `Loaded script: <path>` (with `(depth=N)` for indented/nested
+   scripts), not raw tab/whitespace-cluttered text.
+4. Manually: confirm the file's own 9 `#`-prefixed header/footer lines
+   (`#separator`/`#path`/`#fields`/etc.) still show format
+   `zeek_modbus_meta_line` with severity `UNKNOWN` -- this is honest
+   and expected (pure structural metadata, not a real log event), not a
+   regression.
+
+## v4.9.106 -- HDFS datanode/namenode log severity support extended to two more real timestamp-prefix shapes, plus a startup-banner continuation fix (2026-08-31)
+
+Gal asked to open a bug for HDFS `datanode_mesos`-style lines showing no
+severity, then pasted two large real samples directly: a classic Hadoop
+`StringUtils.startupShutdownMessage()` DataNode startup banner plus many
+`TIMESTAMP INFO logger: message` operational lines (block reports,
+`FsDatasetAsyncDiskService: Deleted ...`, etc.), all with a real
+ISO-timestamp-with-millis prefix and NO process-id field.
+
+**Root cause:** the existing `hdfs_datanode_namenode_log` format
+(US-61) requires a fixed `YYMMDD HHMMSS PID` prefix before
+`LEVEL logger: message`. Two real shapes in Gal's data don't have that:
+(1) a Mesos-style HDFS line with NO timestamp/pid prefix at all, just
+`LEVEL logger: message`; (2) the newer HDFS V2 ISO-timestamp style
+(`2015-12-03 14:37:47,611 INFO logger: message`), also with no
+`PID` field. Neither could ever match the existing pattern, so every
+real line fell through to `unrecognized`/UNKNOWN.
+
+**Fix, two parts:**
+1. `hdfs_datanode_namenode_log`'s regex now makes the entire
+   `timestamp`+`pid` prefix OPTIONAL AS A UNIT (not just each field
+   independently) -- covers the real Mesos-style no-prefix shape.
+2. A new sibling format, `hdfs_v2_log4j_style_no_thread`, covers the
+   ISO-timestamp-with-millis shape. **Not folded into the existing
+   pattern** -- an early attempt to widen `hdfs_datanode_namenode_log`'s
+   own regex passed isolated regex tests but FAILED against the real
+   `ingest_file()` pipeline: an earlier, more generic catch-all pattern
+   already in `LOG_FORMATS` (`skybox_timestamp_msg`) was claiming these
+   lines first, list-order-first-match-wins (confirmed directly: a
+   reproduction against the real pipeline showed
+   `format=skybox_timestamp_msg, severity=UNKNOWN` for these lines
+   before the fix). Same "place a new, more-specific format EARLIER in
+   the list rather than widen an existing pattern" precedent already
+   established in this file for `zookeeper_dash_level_bracket_context`
+   and `spark_log4j_slash_timestamp_format`.
+3. The real `StringUtils.startupShutdownMessage()` banner
+   (`/****.../`, `STARTUP_MSG:   ...`, `****.../`) now folds into ONE
+   logical multiline record instead of fragmenting into several bogus
+   standalone ones -- 3 new entries in `parser_layer.py`'s
+   `_CONTINUATION_PATTERNS` whitelist, same bug class as this project's
+   existing Kryo-serialization-trace/YARN-container-killed/JVM-thread-
+   dump-header continuation fixes.
+
+Both new/widened formats derive severity purely from the real `level`
+token via the existing generic `_SEVERITY_ALIASES` table -- no
+format-specific severity code needed for either. Neither shape has a
+timestamp that always parses (the no-prefix Mesos shape has none at
+all) -- falls through to the existing `timestamp_fallback` mechanism
+honestly, nothing fabricated.
+
+11 new tests in `tests/test_hdfs_datanode_namenode_log_format.py` (5 for
+the Mesos-style no-prefix shape, 6 for the HDFS V2 ISO-timestamp shape
+including the startup-banner-folds-into-one-record check and a full
+3-shape coexistence test). **1030 tests total.**
+
+**Manual test steps:**
+1. Run `pytest tests/test_hdfs_datanode_namenode_log_format.py -v` --
+   expect all 20 tests to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect **1030 passed, 0
+   failed, 0 regressions**.
+3. Manually: add an HDFS DataNode log with Mesos-style
+   no-timestamp-prefix lines (`INFO org.apache.hadoop.hdfs...: message`)
+   as a source -- confirm format `hdfs_datanode_namenode_log` and a
+   real severity, not UNKNOWN.
+4. Manually: add an HDFS V2-style log (ISO timestamps with millis, e.g.
+   `2015-12-03 14:37:47,611 INFO ...`) including a DataNode startup
+   banner -- confirm the banner appears as ONE record (not several
+   fragments), format `hdfs_v2_log4j_style_no_thread` on the
+   operational lines, and real severities throughout.
+
+## v4.9.105 -- Alert Center UI freeze fixed: Absence rule's per-source query batched into one (2026-08-31)
+
+Gal reported the previously-suspected-resolved "stale/frozen UI when
+clicking Acknowledge in Alert Center" bug may have come back, then
+pasted a real `py-spy dump --pid` capture of the actually-frozen app --
+the exact smoking-gun evidence used to root-cause this.
+
+**Root cause (from the real py-spy dump):** the main UI thread was
+stuck in `alerts_view.py`'s `_fetch_live_evaluation()` (a nested
+`QEventLoop.exec()` wait), which was blocked on `AlertsEvaluateWorker`,
+which was blocked inside `AlertService._evaluate_absence()` (the US-16
+Absence/silence alert rule) calling
+`SearchService.latest_ingested_at(source=source)` **once per distinct
+source** -- a classic N+1 query pattern. Gal's real database has 998
+distinct sources, so every single Alert Center refresh (triggered after
+every file/archive-member import finishes) ran nearly 1,000 separate
+queries synchronously on the UI thread. A second real capture (from
+Gal's own live `logscan.log`, taken independently of the py-spy dump)
+confirms the real-world cost of this: `AlertsEvaluateWorker: computed
+evaluate() in 1541.371s` -- **25.7 minutes** for one evaluation pass,
+on a database grown large from that session's HDFS/Hadoop imports.
+
+**Fix:** new `SearchService.latest_ingested_at_by_source()` -- one
+batched `SELECT source, MAX(ingested_at) FROM log_records GROUP BY
+source` query -- replacing the per-source loop in
+`AlertService._evaluate_absence()` when no specific source is
+configured on the rule (a rule with an explicit configured source still
+uses the original single-source lookup, unchanged).
+
+5 new tests: 3 in `tests/test_search_service.py` for the new batched
+method, 1 in `tests/test_alert_service.py` confirming the Absence rule
+still correctly distinguishes a quiet source from an active one after
+the rewrite, plus a matching regression-test rewrite in
+`tests/test_hdfs_log_official_drain_template_coverage.py` (an unrelated
+pre-existing test needed updating after the `hdfs_block_anomaly_label`
+format's real severity assignment made its old
+all-rows-tagged-`reference_file` assertion no longer hold -- confirmed
+that's the intended, correct new behavior, not a bug, before rewriting
+the assertion). **1024 tests total.**
+
+**Manual test steps:**
+1. Run `pytest tests/test_search_service.py tests/test_alert_service.py -v`
+   -- expect all tests in both files to PASS.
+2. Run the full suite, `pytest tests/ -q` -- expect **1024 passed, 0
+   failed, 0 regressions**.
+3. Manually: with a large import actively running (or Alert Center
+   configured with an Absence rule and no specific source), click
+   Acknowledge or Resolve on an alert in Alert Center -- confirm it
+   completes quickly (well under a second), not the multi-minute stall
+   from before.
+4. Manually, if `py-spy` is available: capture `py-spy dump --pid
+   <logscan pid>` while a large import is running and Alert Center is
+   open -- confirm no thread is stuck in `_evaluate_absence`'s old
+   per-source loop.
+
+## v4.9.104 -- US-69: HDFS log format investigated against all 29 official message templates -- already fully covered, no new parsing code needed (2026-08-30)
+
+Gal uploaded the real, published `HDFS.log_templates.csv` (the standard
+LogHub/Drain-mined list of all 29 distinct message shapes that appear in
+the public HDFS_v1 dataset) and asked: "Please open US to add support for
+more log formats of HDFS logs." Alongside it he also uploaded
+`anomaly_label.csv` (the dataset's `BlockId,Label` ground-truth legend,
+575,062 lines) and pasted a `BlockId,Label,Type,Features,TimeInterval,
+Latency` block-session feature listing.
+
+**Per this project's "verify before implementing, never guess" rule, this
+was investigated as a real US (US-69) before any new parsing code was
+written -- and the investigation found the request is already fully
+satisfied by the existing US-61 format (v4.9.87), not by a new one.**
+
+**Why:** `hdfs_datanode_namenode_log`'s regex (`_vendored_parsers.py`)
+captures only the envelope -- `timestamp`, `pid`, `level`, `logger`,
+and an unstructured `message` (`.*`, no shape matching at all). Severity
+comes entirely from the real `level` token on each line via the generic
+`_SEVERITY_ALIASES` table, never from message content. That means the
+format was already template-shape-agnostic by construction: it does not
+matter which of the 29 official message shapes follows the envelope, or
+whether a 30th shape shows up tomorrow that nobody has seen yet -- as
+long as a line has the real `YYMMDD HHMMSS PID LEVEL logger: message`
+envelope, it matches, gets its real severity, and is never `UNKNOWN` or
+`unrecognized`.
+
+**Verification performed (all against the real code, no assumptions):**
+1. Built one representative line per official template (all 29 EventIds,
+   `E1`-`E29`) by filling each masked `[*]` placeholder with an
+   illustrative block ID/IP/component/level, and confirmed all 29 match
+   `hdfs_datanode_namenode_log`'s existing regex directly.
+2. Ran all 29 lines together through the real `ingest_file()` pipeline:
+   zero `unrecognized` records, every line assigned the single correct
+   format, and a real severity split of 22 INFO / 7 WARN (the 7
+   exception/error-shaped templates -- `E4`, `E7`, `E10`, `E12`, `E14`,
+   `E17`, `E20` -- each carry a genuine `WARN` level token on their real
+   HDFS log lines).
+3. Confirmed Gal's real `anomaly_label.csv` does **not** match US-38's
+   CSV-bundle detector (`csv_bundle_ingest.py`, which only triggers on a
+   `vendor`/`message`-shaped 2-column header) -- it correctly falls
+   through to ordinary text ingestion and, since every one of its lines
+   is unrecognized as a log line, gets tagged `reference_file` (US-25,
+   Severity shown as "N/A") rather than a misleading `UNKNOWN`. No code
+   change needed.
+4. Confirmed the same for the pasted block-session feature CSV
+   (`BlockId,Label,Type,Features,TimeInterval,Latency`) -- also
+   correctly tagged `reference_file`, also no code change needed.
+
+**Honest disclosure:** the 29 test lines are constructed, not literal
+lines copied from Gal's own files -- the official published template
+list only gives masked `[*]` shapes, and neither of Gal's two uploaded
+CSVs contains the raw HDFS log text itself (both are metadata/label
+files derived from it). Each test line fills in the masked placeholders
+with illustrative values so the real regex and severity pipeline can be
+exercised end-to-end for every official template, but they should be
+read as template-shape-faithful reconstructions, not verbatim captured
+output.
+
+**No `LOG_FORMATS` pattern was added, and no severity-mapping code was
+changed** -- this release is tests-only, locking in and extending
+confidence (previously only 3 of 29 templates had ever been exercised by
+a test, via US-61's 2 real pasted samples) to all 29 official templates
+plus both non-log artifacts, so a future refactor of this format can't
+silently regress coverage without a test catching it. 65 new tests in
+`tests/test_hdfs_log_official_drain_template_coverage.py`. **1015 tests
+total, up from 950 in v4.9.103.**
+
+**US-69 is Done.**
+
+**Manual test steps:**
+1. Run `pytest tests/test_hdfs_log_official_drain_template_coverage.py -v`
+   -- expect all 65 tests to PASS (29 format-match checks, 29
+   severity checks, plus 6 aggregate/edge-case checks).
+2. Run the full suite, `pytest tests/ -q` -- expect **1015 passed, 0
+   failed, 0 regressions**.
+3. Manually (optional, needs a real HDFS `.log` file): add an HDFS
+   DataNode/NameNode log containing any of the 29 official message
+   shapes as a log source -- confirm every line shows format
+   `hdfs_datanode_namenode_log` with a real severity (never `UNKNOWN`),
+   and that exception/error-shaped lines (matching `E4`, `E7`, `E10`,
+   `E12`, `E14`, `E17`, `E20`) show `WARN`.
+4. Manually: add `anomaly_label.csv` or a `BlockId,Label,Type,Features,
+   TimeInterval,Latency` block-session CSV as a source -- confirm it is
+   tagged `reference_file` with Severity "N/A", not `UNKNOWN`.
+
+## v4.9.103 -- real teardown crash fixed: count()/has_any_records() vs. an already-closed database connection (2026-08-30)
+
+Gal ran the full test suite on his own Windows machine against v4.9.102 and hit a real,
+new error (not a failure -- 947 passed, 1 error, at teardown):
+`tests/test_live_rebuild_workers.py::test_alerts_list_updates_via_background_worker_on_real_db`
+crashed with `sqlite3.ProgrammingError: Cannot operate on a closed database`, raised from
+FOUR different places at once -- `DashboardView._rebuild()`, `ExplorerView._rebuild()`,
+`IssuesView._rebuild()`, and `AlertsView._rebuild()`, all inside their own
+`_has_real_data()`/`has_any_records()` check.
+
+**Root cause: the exact same class of race US-59 (2026-08-27) already fixed for
+`record_file_fingerprint()` -- just a different, previously-unguarded call site.**
+Gal's own captured log shows the mechanism directly: a second test file (`b.log`)
+finishes importing and `add_records` fires `resultsChanged` right as the test window is
+closing. `IngestWorker`/`StoreWorker` finish on a background `QThread` and emit that
+signal via a queued cross-thread connection -- `QThread.isRunning()` going `False`
+only means the thread FUNCTION returned, not that the queued signal has actually been
+delivered to and processed by the main thread yet. By the time Qt does deliver it, all
+four views' `_rebuild()` methods run their real-data check against a connection the test
+had already closed. The log even shows `record_file_fingerprint` correctly catching and
+logging its own already-guarded version of this exact same race one line earlier
+(`database already closed (window closed mid-import) -- skipping fingerprint for
+b.log`) -- proving the mechanism, just not the crash site, was already understood.
+
+**Fix, same shape as US-59's own fix (a guard at the exact call site, not a
+`closeEvent()` restructure):** `SearchService.count()` -- the one shared choke point all
+four views' crashes actually went through, since every one of them calls
+`has_any_records()` -> `count()` as its first real-data check -- now catches
+`sqlite3.ProgrammingError` and returns `0` with a warning log, instead of letting it
+propagate. Safe for the same reason `record_file_fingerprint`'s guard is safe: if the
+connection is already closed, the app (or, in a test, the widget asking) is already
+being torn down, so answering "0 records" here is harmless, not a wrong answer to
+anything that still matters.
+
+3 new tests in `tests/test_search_service.py` (crash reproduction, warning-log
+confirmation, and a normal-case regression check that the guard never fires when the
+connection is genuinely still open). 950 tests total, up from 947 in v4.9.102.
+
+**Manual test steps:**
+1. Run `pytest tests/test_search_service.py -k count -v` -- expect the 3 new
+   `test_count_*` tests to PASS.
+2. Run `pytest tests/test_live_rebuild_workers.py -v` -- expect all 4 tests to PASS
+   with no teardown error.
+3. Run the full suite, `pytest tests/ -v` -- expect 950 passed, 0 failed, 0 errors, 0
+   regressions.
+
+## v4.9.102 -- US-67: Apache HTTP Server's ERROR log now parses with real severities (2026-08-30)
+
+Gal, alongside a live Log Explorer screenshot showing severity UNKNOWN
+rows sourced from `Apache.log`: "Please add US to add support in apache
+logs parsing of severities." He also attached the real, complete file
+itself -- `Apache.log`, 56,481 lines, the public LogHub Apache dataset (a
+real Apache/2.0.49 (Fedora) error_log capture spanning June-December
+2005).
+
+**Not the same thing already supported.** This app already parses
+Apache's *access* log (`web_access_log_ncsa`, US-33 -- one line per HTTP
+request, NCSA Common/Combined shape). Apache's *error* log is a
+completely different, separate file with its own envelope:
+```
+[Thu Jun 09 06:07:04 2005] [notice] LDAP: Built with OpenLDAP LDAP SDK
+[Thu Jun 09 06:07:05 2005] [error] env.createBean2(): Factory error creating channel.jni:jni ( channel.jni, jni)
+[Mon Feb 27 05:41:01 2006] [error] [client 212.34.140.103] File does not exist: /var/www/html/blog
+```
+`[client <ip>]` is present on request-triggered errors, absent on
+server-lifecycle ones (LDAP/mod_jk/worker startup notices) -- both real
+shapes are in the uploaded file.
+
+**A subtle, worth-naming detail found while investigating:** a
+`parse_apache_error_log()`/`APACHE_ERROR_RE` pair already existed
+elsewhere in this codebase's parser file, looking for all the world like
+Apache error_log support already existed -- but neither was ever actually
+wired into the real `LOG_FORMATS` table the ingestion pipeline uses, so
+it silently did nothing. This is very likely *why* this gap went
+unnoticed for so long. Left that dead code untouched (this codebase
+already carries a handful of other never-wired-in utility functions from
+before the `LOG_FORMATS` system existed) and added a real, working
+`apache_error_log` entry to `LOG_FORMATS` instead -- that's what actually
+makes these lines parse correctly now.
+
+**Severity needed zero new mapping code.** The real `level` token
+(error/warn/notice -- all three directly evidenced in the uploaded file:
+38,081 / 168 / 13,755 real lines respectively) already resolves correctly
+through the *existing*, generic severity-alias table: NOTICE -> INFO,
+WARN -> WARN, ERROR -> ERROR. Apache's fuller documented level vocabulary
+(debug/info/crit/alert/emerg, configurable per-module via `LogLevel`)
+also already resolves correctly through that same table -- a real,
+documented Apache value, not yet evidenced in this one real file, same
+"documented but not-yet-evidenced" precedent as this project's Cisco
+severity-digit and FortiOS "emergency" handling.
+
+**Timestamp** needed one new format,
+`"%a %b %d %H:%M:%S %Y"` (`Thu Jun 09 06:07:04 2005`) -- close to, but
+genuinely distinct from, the existing `unix_date_message` shape, which
+requires an extra timezone-name token between the time and the year that
+Apache's own error_log timestamp never carries.
+
+**Message:** `[client <ip>]`, when present, is folded back into the
+displayed message rather than silently dropped (the regex captures it
+into its own group so severity/timestamp extraction stay clean) -- same
+"don't lose real captured information from the visible message"
+precedent as `snort_fast_alert`'s endpoint-splitting fix.
+
+**Verified against the complete real uploaded file:** 52,004 of 56,481
+real non-blank lines (92.1%) match the new pattern, with severity counts
+(INFO 13,755 / ERROR 38,081 / WARN 168) exactly matching a raw
+`grep -c` count of the file's own real `[level]` tokens. The remaining
+4,478 lines (7.9%) are a real, disclosed, deliberately NOT-force-matched
+gap -- same "don't guess" precedent as `web_access_log_ncsa`'s "-" 408
+edge case and `squid_native_access_log`'s 2 corrupted lines: bare
+standalone lines reading literally `script not found or unable to stat`
+with no bracket/timestamp/level prefix at all. Confirmed this is genuine
+truncation/corruption already present in the real capture, not a missed
+pattern: the fuller, well-formed version of this exact message (`[error]
+[client ...] script not found or unable to stat: <path>`) already parses
+correctly elsewhere in the same file -- these specific occurrences are
+just missing their own prefix in the source data. Left honestly
+UNKNOWN/`unrecognized` rather than force-matched; nothing crashes,
+nothing is silently dropped.
+
+10 new tests in `tests/test_apache_error_log_format.py`, using real
+excerpted lines from the uploaded file verbatim (cited by their real
+line number), covering format recognition, all three evidenced severity
+values, the client-IP-folded-into-message behavior, timestamp parsing
+across two different months, the disclosed bare-corruption gap staying
+honestly UNKNOWN, a mixed-file severity tally, a clearly-labeled
+synthetic test for the documented-not-yet-evidenced debug/crit/alert/
+emerg levels, and one true end-to-end test through Log Explorer's real
+severity filter. One pre-existing test,
+`test_no_two_named_formats_match_the_same_real_example`
+(`tests/test_parse_timestamp_format_cache.py`), was updated to include
+this new timestamp shape in its own mutual-exclusivity check -- the same
+routine update every prior new `_TIMESTAMP_FORMATS` entry has required.
+938 tests total, up from 928 in v4.9.101.
+
+**Manual test steps:**
+1. Add `Apache.log` (or any Apache error_log-format file) as a log
+   source.
+2. In Log Explorer, confirm rows that used to show severity UNKNOWN now
+   show ERROR (for `[error]` lines), WARN (for `[warn]` lines), or INFO
+   (for `[notice]` lines).
+3. Click a row whose raw line included `[client <ip>]` (e.g. "Directory
+   index forbidden by rule") and confirm the client IP is still visible
+   in the message, not dropped.
+4. Run `pytest tests/test_apache_error_log_format.py -v` -- expect all
+   10 tests to PASS.
+5. Run the full suite, `pytest tests/ -v` -- expect 938 passed, 0
+   failed, 0 regressions.
+
+**US-67 is now Done.**
+
+## v4.9.102 (continued) -- US-68: three more real Zeek log types, a real dhcp/weird.log collision fixed, and Zeek meta-line clutter hidden from the default view
+
+Gal, alongside a Log Explorer screenshot (running v4.9.101) showing
+UNKNOWN-severity, visibly-garbled rows from `weird.log`/
+`packet_filter.log`/`notice.log`: "Please open another US to check the
+parsing of several logs format all severities are parsed as unknown,
+need to check if we can parse them more precisely." He then uploaded a
+real, complete small Zeek/Bro capture bundle (`conn.log`/`dhcp.log`/
+`dns.log`/`dns.log.gz`/`files.log`/`http.log`/`loaded_scripts.log`/
+`packet_filter.log`/`ssl.log`/`weird.log`) captioned "example for logs
+that parsed as unknown."
+
+Running that real bundle through the actual ingestion pipeline (not
+guessed from the screenshot) found three distinct things:
+
+**1. A real bug, not just an unsupported format: `dhcp.log` was
+silently mis-parsing as `weird.log`.** Both formats have exactly 10 real
+tab-separated fields, and neither pattern anchored anything beyond a
+generic "any text" group per field -- so `dhcp.log`'s 2 real rows were
+matching `zeek_weird_data_row` (US-63), misreading `dhcp.log`'s own
+`lease_time`/`trans_id` fields as `weird.log`'s `notice`/`peer` fields
+and producing a wrong, fabricated severity. Fixed by anchoring the one
+field that's genuinely different between the two formats: `weird.log`'s
+`notice` field is always the literal `T` or `F` (Zeek's real `bool`
+type); `dhcp.log`'s own 9th field (`lease_time`) is a float like
+`4.294967e+09`, which can never satisfy that. Confirmed both directions
+of the fix: `weird.log`'s own real sample line still parses exactly as
+it did before (US-63's existing tests re-run unchanged), and `dhcp.log`'s
+2 real rows now correctly match their own new format instead.
+
+**2. Two genuinely new, previously-unsupported real Zeek log types:**
+`packet_filter.log` (5 fields) and `ssl.log` (19 fields) -- exactly two
+of the four formats US-63 explicitly deferred as a lower-priority
+scoping question ("app_stats.log, loaded_scripts.log, packet_filter.log,
+and dhcp.log ... worth a separate scoping pass"), and this real bundle
+turned out to carry real data for both. Added as their own named
+formats, same "exact field count, anchored to end-of-line" discipline as
+every other Zeek format in this app.
+
+- `packet_filter.log`'s real `success` field (a real Zeek bool) directly
+  says whether Zeek could actually install the requested BPF filter --
+  `success=T` (the real evidenced value) -> INFO; `success=F` --
+  documented Zeek semantics, not yet independently evidenced -- means
+  Zeek isn't seeing the traffic it was told to filter for at all, a real
+  monitoring blind spot, not a minor warning -> ERROR.
+- `ssl.log`'s real `last_alert` field: a real "-" (no alert) and the
+  real, evidenced `close_notify` (TLS's own normal, graceful
+  session-end signal) both -> INFO. Any OTHER real alert value -- the
+  second real sample row shows a genuine `unknown-59807`, an alert code
+  Zeek itself couldn't name -- is real signal worth surfacing, but this
+  field alone can't safely distinguish a merely-noteworthy alert from a
+  hard TLS failure (Zeek's own alert *level* isn't captured by this
+  field), so it maps to WARN rather than a guessed ERROR/FATAL.
+
+**3. Not a parsing bug at all, but the actual dominant source of the
+screenshot's clutter: Zeek's own structural header lines were never
+tagged as severity-less.** `zeek_modbus_meta_line` (US-27) already
+correctly matches every Zeek log type's 9 `#`-prefixed header/footer
+lines (it checks only the directive keyword, not which log type it's
+in) -- but those 9 lines-per-file were never tagged as metadata, so
+they show up as 9 real UNKNOWN-severity rows for literally every Zeek
+source, regardless of how well-supported its actual data rows are. This
+is exactly what the screenshot's rows showing raw tab-separated
+field-list text as "Message" actually were -- the real `#fields`/
+`#types` header lines' own values, correctly captured, just with
+nowhere to hide. Fixed by tagging these `no_native_severity`, the exact
+same declutter mechanism US-48 already built for macOS syslog's
+severity-less export -- still fully visible via the Tag filter, just no
+longer dominating every Zeek source's default "unknown" view.
+
+**Not fixed here, and not a format gap:** `loaded_scripts.log` (the 4th
+format US-63 deferred) was confirmed, from the real uploaded file, to
+have no per-line timestamp or severity concept at all (`#fields name` /
+`#types string` -- a flat list of loaded script file paths from one Zeek
+startup, not an event log) -- same "not actually a log" reasoning as
+US-25's `abnormal_label.txt` precedent, so nothing was built for it.
+
+Verified against the real uploaded bundle: `dhcp.log`'s 2 real rows now
+match `zeek_dhcp_data_row` (both INFO); `packet_filter.log`'s 1 real row
+matches `zeek_packet_filter_data_row` (INFO); `ssl.log`'s 2 real rows
+both match `zeek_ssl_data_row` (INFO, then WARN for the real unnamed
+alert code); every file's 9 meta lines are now tagged `no_native_severity`
+and hidden from Log Explorer's default view. 9 new tests in
+`tests/test_zeek_dhcp_packet_filter_ssl_log_format.py`, using the real
+uploaded lines verbatim, including a direct regression check that the
+collision fix doesn't disturb `weird.log`'s own already-shipped (US-63)
+behavior. 947 tests total, up from 938 earlier in this same v4.9.102
+delivery (US-67 above).
+
+**Manual test steps:**
+1. Add `dhcp.log`, `packet_filter.log`, or `ssl.log` (or the full
+   bundle) as log sources.
+2. Confirm `dhcp.log`'s rows now show format `zeek_dhcp_data_row` /
+   severity INFO with a readable "DHCP `<mac>` -> `<ip>`" message,
+   instead of a wrong, fabricated `zeek_weird_data_row` match.
+3. Confirm `packet_filter.log`/`ssl.log` rows now show real
+   severities/messages instead of UNKNOWN/raw jumbled text.
+4. With no Tag filter checked, confirm the 9 `#`-prefixed header/footer
+   rows per file no longer appear in Log Explorer's default view; check
+   the "No native severity in source" tag checkbox and confirm they
+   reappear.
+5. Run `pytest tests/test_zeek_dhcp_packet_filter_ssl_log_format.py -v`
+   -- expect all 9 tests to PASS.
+6. Run the full suite, `pytest tests/ -v` -- expect 947 passed, 0
+   failed, 0 regressions.
+
+**US-68 is now Done.**
+
+## v4.9.101 -- the mystery `test_cancelled_large_import_resumes_on_readd_instead_of_restarting_from_zero` failure, finally root-caused: a genuine test timeout on real hardware, not a bug (2026-08-29)
+
+After v4.9.99 shipped, Gal reported that
+`test_cancelled_large_import_resumes_on_readd_instead_of_restarting_from_zero`
+kept FAILING on his real Windows machine, and every attempt to see
+*why* ran into the same wall: the whole-suite run, and even just
+running that one test file, silently stopped partway through with no
+FAILURES section ever printed -- the terminal just returned to the
+prompt with no traceback. Three rounds of increasingly targeted pytest
+invocations were needed to get past this:
+
+- A whole-suite `-v` run got through the CRLF-fixed test (confirming
+  v4.9.99's fix worked) but then died silently right after this test's
+  own FAILED line.
+- Isolating to just `tests/test_import_resume_checkpoint.py -v` hit the
+  exact same wall -- the file has another test *after* this one, and
+  that was enough to reproduce the silent death.
+- Only adding `-x` (stop at the first failure, so no further test ever
+  starts) finally let pytest print the real traceback before anything
+  could crash it.
+
+**Why the run was silently dying before printing anything:** this
+test's own background `IngestWorker` `QThread` was still running when
+the test failed and moved on. The *next* test's `qtbot.addWidget()`
+teardown then destroyed a widget that still owned that live thread --
+a hard process abort (`Fatal Python error: Aborted` in this project's
+own sandbox; on Gal's machine, the whole `pytest` process just stops
+with no further output) that happens before pytest can ever reach its
+own "print the FAILURES section" step. This is a real, if familiar,
+gotcha of testing background-`QThread` code with `pytest-qt` and has
+been noted in this project before -- it just took three rounds to
+narrow in on the one flag (`-x`) that avoids it.
+
+**The actual traceback, once visible:**
+
+```
+pytestqt.exceptions.TimeoutError: waitUntil timed out in 30000 milliseconds
+```
+
+at `tests/test_import_resume_checkpoint.py:457`, inside
+`test_cancelled_large_import_resumes_on_readd_instead_of_restarting_from_zero`'s
+own `qtbot.waitUntil(lambda: view.progress_row.isHidden(),
+timeout=_RESUME_TO_COMPLETION_TIMEOUT_MS)` call -- a genuine timeout,
+not a correctness failure. The resume/checkpoint mechanism itself
+worked completely correctly; it simply didn't finish within the
+30-second budget on Gal's real machine.
+
+**Root cause:** `_RESUME_TO_COMPLETION_TIMEOUT_MS = 30000` was
+calibrated against this project's own sandbox, which this project has
+repeatedly measured (see the ANALYZE/query-planner-stats
+investigation, v4.9.79-v4.9.83) to be 30-300x *faster* than Gal's real
+disk. Gal's own captured "Captured log call" section gave the exact
+numbers needed to confirm this precisely rather than just guess at it:
+6 post-resume chunks of 20,000 records each (120,000 records total)
+were stored in 3.553s + 3.176s + 3.473s + 3.964s + 3.611s + 4.126s =
+21.903s on his machine. The test's resume needed 178,001 records total
+(200,000 minus the 21,999 already stored before the cancel), which
+projects to roughly 21.903 x (178,001 / 120,000) ≈ 32.5 seconds of real
+work -- just barely *over* the old 30-second budget, with no margin
+left for any further slowdown (antivirus scanning, background load, a
+slightly fuller disk, etc). Not a new bug, not a regression: the same
+"real disk is much slower than this sandbox" gap this project has hit
+and documented multiple times before, this time tripping a hardcoded
+test timeout rather than a live UI freeze.
+
+**Fix:** `_RESUME_TO_COMPLETION_TIMEOUT_MS` raised from `30000` to
+`180000` (six minutes' worth of headroom over the ~33s actually
+needed) in `tests/test_import_resume_checkpoint.py`. Raised generously
+rather than trimmed to the bare minimum that would have passed this
+one run: a slow-but-passing test only costs wall-clock time on an
+already-infrequent manual full-suite run, while a tight budget risks
+this exact false failure again on a slightly slower day. This constant
+gates the same `qtbot.waitUntil(...)` call in two tests --
+`test_cancelled_large_import_resumes_on_readd_instead_of_restarting_from_zero`
+and `test_a_changed_file_never_trusts_a_stale_checkpoint_falls_back_to_a_full_reparse`
+-- both now use the more generous budget.
+
+**Verified:**
+- `tests/test_import_resume_checkpoint.py -v` alone: all 16 tests pass
+  (36.33s), including both of the above.
+- Full suite (`tests/ -q`): 928 passed, 0 regressions, confirming the
+  only change in behavior is that these two tests now have more room to
+  finish on real, slower-than-this-sandbox hardware.
+
+**Test steps (for Gal, on his own machine):**
+1. Pull this build, then run:
+   `pytest tests/test_import_resume_checkpoint.py -v`
+   Expect: all 16 tests PASS, including
+   `test_cancelled_large_import_resumes_on_readd_instead_of_restarting_from_zero`
+   and
+   `test_a_changed_file_never_trusts_a_stale_checkpoint_falls_back_to_a_full_reparse`.
+2. Run the full suite: `pytest tests/ -v` (or `python -m pytest
+   tests/ -v` -- both now work identically thanks to v4.9.99's
+   `pytest.ini` fix). Expect: every test passes, with no silent stop
+   partway through.
+3. If any test's own wait still times out on your machine (a much
+   slower disk than even this budget expects, background load, etc),
+   the failure will now show a clear `pytestqt.exceptions.TimeoutError`
+   with a full traceback and captured log -- please paste that back
+   rather than the bare "FAILED" line, so the exact timing can be
+   checked against the new 180-second budget.
+
+## v4.9.100 -- the UNION rewrite's own row-fetch bounded, closing the last known gap in the severity-OR-chain freeze investigation (2026-08-29)
+
+Right after v4.9.99 shipped, Gal uploaded three fresh `logscan.log`
+excerpts (from his live, running app) all showing the same pattern
+recurring repeatedly: `_run_search: full filter->search->render cycle
+took` 90.249s, 90.274s, 90.032s -- each one paired with a concurrent
+`add_records: WAL checkpoint after large insert finished in` 70-90s.
+Then a real `py-spy dump` caught it directly: `Thread 20988 (active)`
+sitting inside `_union_severity_search` (search_service.py:1863) --
+`_search`'s own OR-chain-with-N/A fast path added earlier the same day.
+
+**Root cause:** `_union_severity_search()`'s WHERE-clause plan is fast
+and correctly indexed (that's the whole point of the UNION rewrite --
+see this file's own "v4.9.9x -- UNION REWRITE" section above) -- but its
+own ROW-FETCH step (`SELECT lr.* FROM log_records lr JOIN (...) u ON
+lr.rowid = u.rowid ORDER BY lr.ingested_at DESC LIMIT ?`) never got the
+same `_ROW_FETCH_SCAN_CAP`/`_bounded_rows()` bounded-fetch treatment
+`_search()`'s OTHER broad-query branch already has (see this file's
+"_ROW_FETCH_SCAN_CAP" section above) -- simply because this method
+didn't exist yet when that fix was built, so nothing was ever wired up
+here. The JOIN's final `ORDER BY ingested_at DESC LIMIT` still has to
+fully materialize and sort the entire matched set before trimming to a
+page -- the identical blocking-sort mechanism, just recurring in a
+different, newer code path.
+
+**Fix:** once `_union_severity_search()`'s own (already fast, already
+indexed, UNTOUCHED) COUNT confirms `true_total` meets or exceeds
+`_TOTAL_MATCHES_SCAN_CAP`, the fetch now routes through the EXACT SAME
+`_bounded_rows()` the general broad-query branch already uses, against a
+plain OR-chain AST rebuilt from `severity_values`/`rest_clauses`.
+`NOT INDEXED` (`_bounded_rows()`'s own mechanism) bypasses SQLite's query
+planner entirely -- no index is used at all, so there's no plan for the
+planner to choose badly -- which means it sidesteps the UNION rewrite's
+whole reason for existing (a planner index-choice risk) for this bounded
+path, with zero new SQL patterns needed. Below the cap, the UNION
+rewrite's existing exact JOIN-based fetch is completely unchanged.
+
+Same honestly-disclosed trade-off as `_bounded_rows()`'s own docstring
+already describes for the general case: the bounded page is the most
+recent matches found within the most recent `_ROW_FETCH_SCAN_CAP` rows
+scanned, not a mathematically-guaranteed exact "true most-recent N
+across the entire table" -- not a new kind of imprecision, the identical
+one already accepted and shipped for the general broad-query case.
+
+**Approved directly by Gal** ("Yes, fix it now (Recommended)"), after
+confirming this is the same disclosed-but-deferred row-fetch cost, now
+recurring consistently on his real, growing database.
+
+**3 new tests** in `tests/test_search_service.py`, bringing the suite to
+**928/928 passing** (up from 925):
+`test_union_rewrite_uses_bounded_row_fetch_when_total_matches_is_capped`
+(confirms the `NOT INDEXED` bounded path is used once over the cap, and
+that `total_matches` stays exact since the COUNT half is untouched),
+`test_union_rewrite_still_uses_the_exact_join_fetch_below_the_scan_cap`
+(confirms the existing exact JOIN fetch is unchanged below the cap), and
+`test_union_rewrite_bounded_row_fetch_returns_rows_ordered_by_recency`
+(confirms the bounded page is still sorted by ingested_at DESC).
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Run your `severity:unknown or severity:n/a or severity:warn` (or
+   similar OR-chain-with-N/A) query against your real, large database,
+   ideally while an import is also running concurrently.
+3. The search should now return noticeably faster than the ~90s you were
+   seeing -- and the concurrent import's own `add_records`/WAL-checkpoint
+   lines should no longer show a matching 70-90s stall right alongside
+   it.
+4. If the true match count is very large, the status line may show
+   fewer than the usual page of results in rare cases (the same honest
+   "at least N" trade-off already in place elsewhere) -- for your real
+   problem-view queries (matching a large, dense, growing fraction of
+   the table) this is expected to almost never happen in practice.
+5. Run `pytest tests/ -v` -- expect 928/928 passing (up from 925 in
+   v4.9.99).
+
+## v4.9.99 -- a real Windows-only test-fixture bug and a real test-suite-importability bug, both fixed (not product bugs) (2026-08-29)
+
+Gal ran `pytest tests/ -v` on his own Windows machine against v4.9.98 and
+hit two problems this project's own Linux sandbox never surfaces:
+
+**1. `test_file_watcher_add_source_with_a_start_offset_skips_ahead` FAILED.**
+Same class of bug as v4.9.95 and US-34 before it (see those sections
+above): the test writes its fixture with `Path.write_text(text,
+encoding="utf-8")`, no `newline=""` argument. On Windows this silently
+turns every `"\n"` into `"\r\n"` on disk. The test hardcodes a byte
+offset (14) computed assuming plain 7-byte `"line-N\n"` lines -- on
+Windows, with 8-byte `"line-N\r\n"` lines instead, that offset lands in
+the middle of a line instead of at the start of the next one. Reproduced
+directly (writing the exact CRLF bytes Gal's Windows write would have
+produced, and confirming the test then fails the same way here), then
+fixed the same way both prior times: added `newline=""` to this test's
+own `write_text()` call and to this test file's two fixture-writing
+helper functions (`_write()`, `_write_big_log()`, both used across every
+layer of this suite), so every fixture this file writes now matches its
+literal string byte-for-byte on any OS. No product code touched.
+
+**2. A separate attempt to isolate one test with plain `pytest
+tests/test_import_resume_checkpoint.py` failed to even COLLECT**,
+with `ModuleNotFoundError: No module named 'logscan_desktop_app'`.
+Root cause, confirmed by reproducing the identical error in this
+project's own sandbox: this project has never had any packaging config
+(no `setup.py`/`pyproject.toml`, no editable install) -- `logscan_
+desktop_app` is just a plain sibling directory of `tests/`, importable
+only because the project ROOT happens to already be on `sys.path`. That
+only happens automatically when pytest is invoked as `python -m pytest`
+(which inserts the current working directory onto `sys.path`) -- pytest's
+own default import mechanism does NOT do this on its own; invoking the
+installed `pytest` command directly (exactly what Gal did, with no `-m`)
+never added the project root, and always would have failed the same way,
+on any machine, going all the way back to before this fix -- it just
+hadn't been hit yet. Fixed with a new `pytest.ini` (`pythonpath = .`,
+pytest's own native fix for this, supported since pytest 7.0 -- both this
+project's sandbox, pytest 9.0.3, and Gal's own machine, pytest 9.1.1,
+comfortably support it): the project root is now always on `sys.path`
+for every test run, regardless of how pytest is invoked or what directory
+it's run from. Reproduced Gal's exact failure here first (plain `pytest
+tests/test_import_resume_checkpoint.py`, no `-m`, from the project root),
+confirmed this fix resolves it, only then shipped.
+
+Both are test-infrastructure fixes only -- neither touches any shipped
+app code. **925/925 tests passing** (unchanged count -- both fixes make
+existing tests/invocations work correctly, no new tests needed), verified
+BOTH as `python -m pytest tests/ -q` AND as plain `pytest tests/ -q` (the
+exact two invocation styles whose difference caused problem #2), each
+run producing the same 925/925 result.
+
+### Manual test steps (for Gal)
+
+1. Run `pytest tests/ -v` (no `-m python`, exactly as before) on your
+   Windows machine against this build -- `test_file_watcher_add_source_
+   with_a_start_offset_skips_ahead` should now pass.
+2. Try isolating a single file the same way that hit the
+   `ModuleNotFoundError` before: `pytest tests/test_import_resume_
+   checkpoint.py -v` -- it should now collect and run normally (16/16
+   passing), with no import error.
+3. For completeness, also confirm `python -m pytest tests/ -v` still
+   works exactly as before (it always did) -- expect 925/925 passing
+   either way you invoke it.
+
+## v4.9.98 -- two fixes for a live "imports getting slow" report: the context-lines index now builds at startup, not mid-import, and rapid row clicks no longer each start their own redundant lookup (2026-08-29)
+
+Right after v4.9.97 shipped, Gal kept pasting live `logscan.log` excerpts
+from his actual running environment showing escalating slowness:
+`add_records` chunks stretching to 16-20s, a `search:` call taking
+48.747s, an `add_records: WAL checkpoint after large insert finished in
+43.668s`, an `ensure_context_lines_index: built idx_log_records_source_line
+in 51.179s` logged 15s later, and then SEVEN separate
+`_on_row_clicked: full click->detail cycle took` lines (32.565s through
+51.614s EACH) all finishing within the same second -- plus a real
+`py-spy dump` and a full uploaded `logscan.log`. Gal confirmed:
+**"Yes, investigate now."**
+
+**Root cause #1, confirmed against Gal's own log timestamps:**
+`idx_log_records_source_line` (the index every "surrounding context"
+lookup needs) was, until now, built lazily -- only the very first time
+ANY row was ever clicked, on whatever database size existed at that
+moment (see `ensure_context_lines_index()`'s own docstring). Building an
+index over an already-multi-million-row table is one long, uninterrupted
+write transaction, and SQLite allows only one writer at a time for the
+whole database file -- so a concurrently-running import's own
+commit/checkpoint has to wait behind it if the two happen to collide.
+That's exactly what the 43.668s checkpoint stall lining up against the
+51.179s index build shows: they were the same collision.
+
+**Fix #1:** `ensure_context_lines_index()` now also runs from
+`StartupDetectionWorker.run()`, at app launch, on a background thread --
+the exact same "lazy, off-main-thread, run-once bootstrap" pattern
+already used for `idx_log_records_timestamp`,
+`idx_log_records_is_reference_file`, and the query-planner stats. By the
+time a user is actively importing AND clicking rows, the index already
+exists, so this exact collision can no longer happen. Every install
+after its first post-upgrade startup pays nothing extra here --
+`ensure_context_lines_index()`'s own `sqlite_master` pre-check is a
+cheap, near-instant read.
+
+**Root cause #2, confirmed by reading the code:** every single row
+click started its own brand-new `ContextLinesWorker`, with its own new
+database connection and its own query -- with no guard against a rapid
+click landing while a PREVIOUS click's lookup was still running.
+v4.9.15's `_detail_render_generation` guard already made this CORRECT (a
+stale render can't corrupt the panel), but it never stopped the
+REDUNDANT WORK: the seven overlapping 32-51s lookups in Gal's log were
+seven separate clicks each paying the full cost of Root cause #1's
+blocking window, compounding it into a pile of near-identical
+multi-second-to-tens-of-seconds waits.
+
+**Fix #2:** `ExplorerView._render_detail()` is now a coalescing wrapper
+around the original logic (renamed `_render_detail_once()`).
+`_context_lookup_in_flight` tracks whether a lookup is currently
+running; a click that lands while one is already in flight doesn't
+start a second one -- it just records itself as `_pending_detail_row`
+(still bumping `_detail_render_generation`, so the in-flight lookup
+still correctly recognizes it's gone stale) and returns immediately.
+Once the in-flight lookup finishes, the wrapper's own loop notices the
+pending row and runs exactly one more lookup for it -- and keeps doing
+that for however many more clicks land in the meantime. A burst of N
+rapid clicks now costs at most one lookup per real "settle point" along
+the way, never one per click.
+
+Both fixes were approved explicitly: **"Yes, build it proactively
+(Recommended)"** for Fix 1, **"Yes, add the guard (Recommended)"** for
+Fix 2.
+
+**Separately noted, not addressed by either fix:** the steady (non-
+spiking) ~8-10s/chunk `add_records` baseline in Gal's log is very likely
+the already-documented "real disk is 30-300x slower than this sandbox"
+finding from the earlier query-planner-stats investigation -- a harder,
+architecture-level cost that neither of today's fixes touches. Flagged
+here explicitly so it isn't mistaken for something this version claims
+to have fixed.
+
+**2 new tests**, bringing the suite to **925/925 passing** (up from 923):
+
+- `tests/test_startup_detection_worker.py::test_worker_builds_the_context_lines_index`
+  -- proves the worker's `run()` now builds
+  `idx_log_records_source_line`, checked directly against the on-disk
+  database via a fresh connection, mirroring the existing
+  `test_worker_builds_the_timestamp_index` test exactly.
+- `tests/test_explorer_filters.py::test_a_burst_of_rapid_clicks_while_a_lookup_is_in_flight_costs_only_one_more_lookup`
+  -- fires a burst of 4 rapid clicks (rows A, B, C, D) with row A's
+  lookup deliberately held in flight (same deterministic reentrant-hook
+  technique as the existing v4.9.15 reentrancy test, extended to a
+  3-click burst instead of 1), and asserts only 2 real
+  `ContextLinesWorker.run()` calls happen -- A's own superseded one, plus
+  exactly one more for D (the burst's final settle point) -- never one
+  per click (which would be 4), while also confirming the panel ends up
+  showing only D's content.
+
+### Manual test steps (for Gal)
+
+1. Update to this build and let the app fully launch once (this is the
+   one-time startup that builds the context-lines index if it isn't
+   already there from a prior click -- on your real database this may
+   take a noticeable few seconds the FIRST time only; every launch after
+   that should show no difference).
+2. Start a large import (something that will take at least 30-60
+   seconds), and WHILE it's running, click through several different
+   rows in Log Explorer, including clicking a few rows rapidly in
+   succession. Confirm the app stays responsive -- no more multi-second-
+   to-tens-of-seconds freezes tied to the import.
+3. Watch `logscan.log` during that same import: you should no longer see
+   an `ensure_context_lines_index: built ...` line appear mid-import
+   (it should only ever appear, if at all, once, right after a fresh
+   launch) -- and you should no longer see a run of several
+   `_on_row_clicked: full click->detail cycle took` lines all in the tens
+   of seconds, one right after another.
+4. Run `pytest tests/ -v` -- expect 925/925 passing (up from 923 in
+   v4.9.97).
+
+## v4.9.97 -- cancelled/interrupted large-file imports now resume where they left off, instead of re-parsing the whole file from byte 0 (2026-08-29)
+
+Gal reported what looked like storage being broken ("I think import
+storage part is not working"), backed by a live `logscan.log` excerpt
+showing his `HDFS.log` (a ~1.58GB file whose import had previously been
+cancelled partway through) logging `add_records: stored 0/20000 records`
+chunk after chunk for over 20 minutes straight after being re-added, plus
+a screenshot showing `HPC.log`/`debug.log` correctly marked "already
+imported -- unchanged since last import, skipped" while `HDFS.log` kept
+re-importing.
+
+**Root cause, confirmed by reading the code, not guessed:** nothing was
+actually broken. `normalizer.py`'s deterministic per-record id (source
+path + byte offset + line number) plus `LogStore.insert_many()`'s
+`INSERT OR IGNORE` correctly recognized every record as already stored
+and correctly declined to duplicate it -- "stored 0/20000" is a CORRECT
+outcome, not data loss. The real problem: the "already imported, skip
+entirely" fingerprint (`record_file_fingerprint()`, checked via
+`file_fingerprint()`) is only ever recorded on a full, clean,
+non-cancelled, non-errored import finish (`add_logs_view.py`'s
+`_finish_file()`). A cancelled (or app-closed-mid-import, or errored)
+large file's import never gets that fingerprint, so re-adding it forced
+a full re-read of the WHOLE file from byte 0 every single time --
+correctly, but very expensively, rediscovering almost everything as an
+already-stored duplicate.
+
+**Fix:** a new, separate, lighter-weight "resume checkpoint" (deliberately
+NOT the same table/columns as `ingested_files`'s full-completion
+fingerprint, to avoid any risk of corrupting that table's meaning):
+`search_service.py`'s new `resume_checkpoints` table plus
+`resume_checkpoint()` / `record_resume_checkpoint()` /
+`clear_resume_checkpoint()`, updated after EVERY successfully-stored
+streaming chunk during a merged-worker (real database) import, not just
+at final completion. `ingest_worker.py`'s `_run_streaming()` checks for a
+checkpoint before starting: if the file's CURRENT size and modification
+time EXACTLY match what was recorded at checkpoint time, the import
+resumes from that exact byte offset/line number instead of byte 0; ANY
+difference (the file changed at all) discards the checkpoint and falls
+back to a full, safe re-parse from the start, same as before this fix.
+A full, clean completion clears the checkpoint and records the ordinary
+fingerprint, exactly as before.
+
+Safe for every log format, including multi-line-grouped ones (a Java
+stack trace spanning several physical lines): `ingest_pipeline.py`'s
+streaming parser (`ParserLayer.feed()`) only ever hands back a fully-
+closed logical record, never a half-open continuation group, so the
+position recorded right after the last closed record is always a safe
+place for a fresh parser to resume from, regardless of whether that
+record was one line or several -- proven directly by a dedicated test,
+not just argued.
+
+**16 new tests** in `tests/test_import_resume_checkpoint.py`, across four
+layers: `SearchService`'s own checkpoint persistence (CRUD, in isolation);
+`ingest_pipeline.ingest_file()`'s `on_checkpoint`/resume parameters
+directly (including the multi-line stack-trace safety case);
+`FileWatcher.add_source()`'s own seek-on-first-open behavior in
+isolation; and the full real wiring end-to-end (`IngestWorker`/
+`AddLogsView`, via `qtbot`) -- proving a cancelled-then-re-added real
+file resumes correctly and ends up with the exact right total record
+count, no duplicates, and that a file that changed in between correctly
+falls back to a full reparse instead of trusting a stale checkpoint.
+**923/923 tests passing** across the full suite (up from 907) -- no
+regressions anywhere else.
+
+Scoped deliberately: this only covers the plain single-file streaming
+ingest path (the one a large `.log`/`.csv`/etc file actually uses).
+Archives (`.zip`/`.tar`/`.gz`/`.rar`), JSON bundles, and CSV bundles are
+unaffected -- they keep their exact prior behavior (unchanged file: skip
+entirely via the existing fingerprint; anything else: full reparse from
+byte 0).
+
+### Manual test steps (for Gal)
+
+1. Add a large log file (large enough that the import takes at least a
+   few seconds -- big enough to click Cancel while it's still in
+   progress).
+2. Click Cancel partway through. Confirm the status message still shows
+   the partial "kept" count, same as before this fix.
+3. Add the SAME file again, unchanged. Watch `logscan.log`: instead of a
+   long run of `add_records: stored 0/20000 records`, you should see a
+   line like `Resuming previously-interrupted import: ... -- picking up
+   at line N (M record(s) already stored from before, unchanged since
+   then)`, and the import should finish in roughly the time it takes to
+   read the REMAINING portion of the file, not the whole thing again.
+4. Let it finish. Confirm the final total record count for that file is
+   exactly right (use Log Explorer's source filter, or the "Recently
+   added" count) -- no records lost, none duplicated.
+5. As a safety check: add a large file, cancel it partway through, then
+   genuinely edit/append to that same file (or replace it) before adding
+   it again. Confirm it does a full re-read from the start this time
+   (not a resume) -- the checkpoint must never be trusted once the file
+   has actually changed.
+6. Run `pytest tests/ -v` -- expect 923/923 passing (up from 907 in
+   v4.9.96).
+
+## v4.9.96 -- root-caused and fixed the "Not Responding" search freeze, plus a systemic time-limit safety net for every future search (2026-08-29)
+
+Gal reported the app going fully "Not Responding" on a real Log Explorer
+search (screenshot: `severity:unknown or severity:n/a or severity:warn or
+severity:error`, stuck "Searching..."), and separately pasted real
+`logscan.log` lines showing that exact search taking 995s and 680s (16.6
+and 11.3 MINUTES) on two separate runs. Per Gal's own instruction ("take
+your time with the solution, do full research before starting to fix"),
+this was root-caused with a real, disk-backed 5,000,000-row benchmark
+database built through this app's OWN `SearchService.add_records()` (so
+its schema/indexes/pragmas/FTS triggers exactly match a real install),
+using `EXPLAIN QUERY PLAN` and real timing rather than guessing --
+findings and the full research trail are on file at
+`claude/us58-search-freeze-root-cause-research.md` in the project docs.
+
+**Root cause, confirmed via EXPLAIN QUERY PLAN, not guessed:** `severity:n/a`
+compiles to a DIFFERENT database column (`is_reference_file`) than a plain
+`severity:x` comparison (an existing, deliberate v4.9.73 fix -- see
+`_REFERENCE_FILE_TAG_SQL`'s own comment in `compiler.py`). Gal's query OR's
+several plain-severity leaves together with one `severity:n/a` leaf, then
+ANDs the whole thing with a since/until time range. That combination --
+an OR across two DIFFERENT columns, ANDed with a range on a third -- is
+exactly the shape where SQLite's query planner has to make a cost-based
+judgment call from real table statistics about whether to combine the
+per-column indexes efficiently (`MULTI-INDEX OR`) or fall back to a full
+table scan (`SCAN lr`) -- confirmed both plans actually occur for the
+IDENTICAL query text depending on which indexes/statistics are present.
+On a large, long-running real database, a full scan of millions of rows
+is exactly the 11-17-minute stall Gal's own log timings showed. (An
+earlier idea floated before this research -- that lowering the existing
+`_TOTAL_MATCHES_SCAN_CAP` would help -- was checked and confirmed WRONG:
+the cost lives in the WHERE clause's chosen query plan, not in the
+cap/count logic, so a lower cap would not have changed anything.)
+
+**Fix, both parts approved by Gal ("Im going with your recommendation"):**
+
+1. **Targeted fix (search_service.py, `_severity_or_chain_values()` +
+   `_union_severity_search()`):** when a search's parsed query matches
+   this exact risky shape (an OR-chain of only plain severities and/or
+   `severity:n/a`, with no severity checkboxes also narrowing it), the
+   query is restructured into one `SELECT rowid ... WHERE <leaf> AND
+   <time range> UNION SELECT rowid ... WHERE <next leaf> AND <time
+   range> ...` per leaf. This FORCES SQLite to use one index per branch
+   -- verified via `EXPLAIN QUERY PLAN` and a correctness check against
+   a known-truth row count -- instead of leaving the full-scan-or-not
+   decision up to the planner's statistics. Reproduces Gal's exact
+   freeze query against the 5,000,000-row benchmark in 0.48s (down from
+   the 995s/680s observed live).
+2. **Systemic safety net (search_service.py, `_SEARCH_TIME_LIMIT_SECONDS`
+   + `_with_search_time_limit`):** `_search()` as a whole is now wrapped
+   with a 90-second SQLite `progress_handler`-based time limit -- ANY
+   search that runs longer than that (this specific shape, or any other
+   query shape not yet known to be risky, including the free-text search
+   path which still has no cap of its own) is aborted and turned into a
+   friendly, already-wired `QueryError` ("This search matched too much
+   data to complete quickly -- try narrowing the time range or filters,
+   then search again."), shown via Log Explorer's existing error label,
+   instead of freezing the whole window for minutes. 90 seconds was
+   chosen with real margin above the slowest CONFIRMED-legitimate search
+   in the same research pass (46.759s, a large but correctly-working
+   bounded search on cold disk cache), so this cannot turn a slow but
+   successful search into a false failure.
+
+**105/105 tests passing** in `test_search_service.py` (7 new: 3 for the
+UNION rewrite's correctness and narrow triggering conditions, 1 for the
+`_severity_or_chain_values()` recognizer itself, 3 for the time-limit
+safety net -- aborts a genuinely pathological query near the configured
+limit, leaves a normal fast search untouched, and does not swallow an
+unrelated genuine `sqlite3.OperationalError`). **907/907 passing** across
+the full suite -- no regressions anywhere else.
+
+Also flagged during this research, NOT yet investigated or fixed (left
+open, on file in the research doc): a newly-noticed `time_bounds()` call
+appearing stuck on the main thread in a live py-spy dump taken mid-freeze,
+and the free-text/FTS5 search path still having no cap or bound of its
+own (backstopped only by the new 90s systemic limit above, not by any
+targeted fix -- this is the still-open "Task #24" item).
+
+### Manual test steps (for Gal)
+
+1. Re-run your exact original query (`severity:unknown or severity:n/a
+   or severity:warn or severity:error`, with the same or a similar
+   since/until time range) against your real, existing database -- it
+   should now return results in well under a second instead of freezing.
+   Log Explorer should never show "Searching..." for more than a moment
+   on this shape again.
+2. To confirm the systemic safety net without needing a genuinely broken
+   query: this is intentionally hard to trigger by hand now that the
+   known risky shape is fixed -- no manual reproduction is expected here;
+   its 3 automated tests (above) directly exercise the abort-and-recover
+   behavior instead.
+3. Run a few of your normal, everyday searches (a plain severity filter,
+   a free-text search, a source/tag filter) -- confirm none of them are
+   slower or behave any differently than before; this fix is meant to be
+   invisible for every search that was already working correctly.
+4. Run `pytest tests/ -v` -- expect 907/907 passing (up from 900 in
+   v4.9.95).
+
+## v4.9.95 -- two Windows-only test-fixture bugs fixed, not product bugs (2026-08-27)
+
+Gal ran `pytest tests/ -v` on his own Windows machine (against v4.9.94)
+and hit 2 real failures that don't reproduce in this project's own Linux
+sandbox:
+
+1. `test_record_file_fingerprint_twice_for_the_same_source_updates_in_place`
+   -- `assert row_count == 1` failed with `assert 0 == 1`.
+2. `test_ingested_files_table_gains_content_hash_column_on_an_existing_database`
+   -- `assert service.file_fingerprint(...) == (42, 111.0)` failed with
+   `assert None == (42, 111.0)`.
+
+**Root cause, confirmed by reading the code, not guessed** -- both are
+the SAME underlying mechanism, and it's the same class of gap as the
+CRLF `write_text()` test-fixture bug found on 2026-08-19 during US-34:
+US-64 (v4.9.91, "Add Logs no longer treats the same file as two
+different sources") made `record_file_fingerprint()`/`file_fingerprint()`
+store and look up the `ingested_files` table's key through a new
+`_fingerprint_key()` helper (`os.path.normcase(os.path.normpath(path))`)
+instead of the raw path string. `normcase()` is a no-op on POSIX (this
+project's own Linux sandbox), but on Windows it also rewrites `/` to `\`
+via `normpath()` -- so `"/logs/app.log"` is actually stored under the key
+`"\logs\app.log"`, not the literal forward-slash string.
+
+Both failing tests predate US-64 and query the raw `ingested_files`
+table directly with the ORIGINAL forward-slash literal, bypassing
+`_fingerprint_key()` entirely -- on Linux this is a no-op difference
+(so these tests never caught anything wrong), but on Windows it means
+the tests were checking for a key that was never actually written,
+regardless of whether the real product behavior (which both tests were
+otherwise correctly set up to exercise) was working. Confirmed by
+simulating Windows path semantics in this sandbox (monkeypatching
+`os.path.normcase`/`normpath` to the stdlib `ntpath` module, the same
+technique this project's own US-64 tests already use) and reproducing
+both exact failures here, then confirming the fix below resolves them.
+
+**This is a test-fixture bug only, not a product bug** -- `_fingerprint_key()`
+itself, and every place that calls it, was already correct; these two
+tests just assumed querying "the same path string that was passed in"
+is equivalent to querying "the same key the product code actually
+stores it under," which stopped being true on Windows the moment US-64
+shipped.
+
+**Fix:** both tests now use `_fingerprint_key()` themselves when
+building the raw SQL query/seed row, so they check against the exact
+key the product code really uses on whatever platform runs the suite,
+rather than a platform-dependent literal.
+
+No product code changed. 900/900 tests passing (unchanged count --
+test-only fix, no new tests needed since the existing ones now correctly
+exercise the platform-independent behavior).
+
+### Manual test steps (for Gal)
+
+1. Run `pytest tests/ -v` again on your Windows machine against this
+   build -- both previously-failing tests should now pass, with no
+   change in the total pass count otherwise (898 passed before -> 900
+   passed now, i.e. these 2 recovering, nothing else changing).
+
+## v4.9.94 -- US-21: user & technical documentation (2026-08-27)
+
+Per the original Log_Scan_Proj.docx Section 7 task breakdown, task 21
+("Write user & technical documentation") -- this project's own division
+of labor lists it as Claude-led (owner "Product Lead" in the original
+docx, reassigned to Claude in this project's Gal-led/Claude-led split),
+but it had never actually been picked up, and a stale status note had
+mistakenly lumped it in with the Gal-led items that need his own
+hands-on input. It doesn't -- this one just needed writing.
+
+Two new documents in `docs/`:
+
+- **`docs/USER_GUIDE.md`** -- how to use the app day to day: getting
+  started, adding logs (drag-and-drop, archives, CSV/JSON bundles,
+  skip-unchanged behavior, chunked large-file imports), Log Explorer
+  (query syntax, filters, histogram click/drag-to-navigate, record
+  detail/context lines), Overview Dashboard, Issues, Alert Center, a
+  supported-formats overview, and a tips/troubleshooting section for
+  the messages people actually see day to day ("already imported,
+  skipped", an ERROR badge not meaning the import failed, etc.).
+- **`docs/TECHNICAL_DOCUMENTATION.md`** -- architecture overview (the
+  six-component pipeline), the `NormalizedLogRecord` schema, the query
+  language grammar, a complete reference table of all 48 currently
+  supported log formats grouped by category (verified by enumerating
+  the actual `LOG_FORMATS` list in code, not written from memory), this
+  project's format-extension process, how to run the test suite, and
+  the build/packaging discipline this project follows.
+
+No product code changed -- documentation only. Full suite re-run as a
+sanity check regardless: 900/900 passing (unchanged from v4.9.93, as
+expected for a docs-only change).
+
+### Manual test steps (for Gal)
+
+1. Open `docs/USER_GUIDE.md` -- confirm it reads clearly as a guide for
+   using the app, and that the described behavior (Add Logs messages,
+   Explorer query syntax, Dashboard click-to-navigate, etc.) matches
+   what you actually see in the app.
+2. Open `docs/TECHNICAL_DOCUMENTATION.md` -- spot-check a few entries in
+   the "Supported log formats reference" table against formats you know
+   the app supports.
+3. Let me know if either document is missing something you'd expect, or
+   if you'd like a different structure/audience split (e.g. a shorter
+   quick-start on top of the full guide).
+
+## v4.9.93 -- US-66: every bar on the Dashboard's graphs is now clickable, straight to Log Explorer (2026-08-27)
+
+Per Gal: "Please open US to add to dash tab in the graph records that every record in graph will be able to be clicked and the relevant logs lines appear in log explorer."
+
+**What already existed:** Dashboard's "Volume Over Time" and "Error Rate Trend" charts (`HistogramWidget`) already supported click-**and-drag** to select a time range and jump to Log Explorer filtered to it (US-14's original zoom gesture, already wired to `_navigate("explorer", ...)` in `dashboard_view.py`). What was missing was Gal's specific ask: a plain **click** on one bar, no drag needed.
+
+### The fix
+
+`HistogramWidget.mouseReleaseEvent()` -- a plain click (0px of drag) on a bar now also emits `rangeSelected`, scoped to just that one bucket's own (start, end) time span, instead of being a pure no-op as before. Because `DashboardView` already wires `rangeSelected` on both histograms straight to Log Explorer navigation, this one widget-level change is what makes every bar clickable -- no `dashboard_view.py` changes needed.
+
+The tricky part: a plain click's first press/release pair is *identical*, event-for-event, to the first half of a double-click (which resets the zoom -- an existing, unrelated gesture). Emitting immediately on every click-release would fire a spurious single-bar zoom right before a real double-click's reset undid it. Fixed by deferring the click-navigation by exactly `QApplication.doubleClickInterval()` (a `QTimer`, cancelled in `mouseDoubleClickEvent()` if a second click actually lands within that window) -- a genuine single click still navigates, just a fraction of a second later than a drag-zoom does; a double-click's reset is never followed by a stray jump.
+
+### Files changed
+
+- `logscan_desktop_app/histogram_widget.py` -- `mouseReleaseEvent()` now schedules a deferred single-bucket `rangeSelected` emit on a plain click; `mouseDoubleClickEvent()` cancels it; new `_pending_click_timer`/`_suppress_next_click` state, `_cancel_pending_click()` helper.
+
+### Tests
+
+4 new tests in `tests/test_histogram_widget.py`: a plain click on a bar navigates to just that bucket's own range (after the deferred interval); clicking a different bar navigates to that bar's own range; a click with no buckets loaded doesn't crash or emit; a double-click's reset is never followed by a stray single-bar navigation, even after waiting past the deferred interval (the critical regression this fix must never cause). One existing test (`test_a_tiny_drag_is_treated_as_a_click_and_does_not_zoom`) renamed/updated to match the new, intentional behavior.
+
+**900/900 passing** (up from 896 in v4.9.92).
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Go to the Dashboard tab. Click once (no dragging) on any single bar in "Volume Over Time."
+3. Confirm it navigates to Log Explorer, filtered to just that bar's time window (a few minutes/hours/etc., whatever bucket width the chart is currently showing).
+4. Same thing on "Error Rate Trend" -- click one bar, confirm it navigates to Log Explorer filtered to that bar's time window AND to ERROR/FATAL severity (matching what the link button below that chart already does for the whole range).
+5. Confirm double-clicking the chart still resets the zoom as before, with no stray extra navigation happening right after.
+6. Confirm click-and-drag across several bars still selects that whole dragged range, same as before this fix (unchanged).
+
+## v4.9.92 -- US-59: closing the app mid-import could crash on "Cannot operate on a closed database" (2026-08-27)
+
+US-59 was opened after Gal's own pytest teardown run crashed with `sqlite3.ProgrammingError: Cannot operate on a closed database` inside `record_file_fingerprint()`. Filed as "To Do" (not yet fixed) with three explicitly open questions: is this test-only or a real production gap; if real, which fix approach; if test-only, what does the test need. Gal then asked "how can I assist with US-59" -- the honest answer turned out to be nothing further was needed: re-reading the actual code settled all three questions directly.
+
+**Root cause, confirmed real (not a test-only artifact):** a background `IngestWorker`/`StoreWorker` QThread emits its `finished_ok` signal at the very end of `run()`, over a queued cross-thread connection, and then `run()` returns. `QThread.isRunning()` going False only means that thread FUNCTION has returned -- it says nothing about whether the main thread's event loop has actually dequeued and processed that already-posted signal yet, since Qt's queued connections are inherently decoupled from thread lifetime. `MainWindow.closeEvent()` waits for exactly `isRunning()` to go False on each worker (`worker.wait(5000)`, `store_worker.wait(5000)`), then immediately calls `self.search_service.close()` -- with no step in between that lets the main thread's event loop actually dispatch a `finished_ok` signal that was posted just before the thread exited. A worker finishing in that narrow window has its queued signal delivered (`_on_worker_finished`/`_on_store_finished` -> `_finish_file()` -> `record_file_fingerprint()`) AFTER the connection is already closed -- a real user closing the app in that exact instant could hit the identical crash Gal's test surfaced, not just pytest-qt's teardown ordering.
+
+### The fix
+
+Considered restructuring `closeEvent()` to drain Qt's event queue (e.g. `QApplication.processEvents()`) between waiting for each worker and closing the database -- rejected: pumping events there risks letting `_finish_file()`'s own `_start_next()` call kick off ANOTHER background worker while the app is already mid-teardown, trading one narrow bug for a subtler one.
+
+Instead, `SearchService.record_file_fingerprint()` -- the exact method that crashed -- now catches `sqlite3.ProgrammingError` around its insert/commit and logs a warning instead of letting the exception propagate up through the Qt slot chain, matching this codebase's established pattern of guarding at the precise point of risk rather than restructuring broader flow (see `watcher.py`'s OSError handling, `add_logs_view.py`'s `_on_store_error`/`_on_worker_error`). This is safe because a file reaching this point has already had its actual log records durably committed by `add_records()` earlier in the same flow -- the only thing lost when this guard fires is the fingerprint optimization itself (this file will simply be re-parsed, not silently skipped, the next time it's dropped in -- no data loss, just one avoidable re-parse of a file added in the last instant before the app closed).
+
+### Files changed
+
+- `logscan_desktop_app/search_service.py` -- new `import sqlite3`; `record_file_fingerprint()`'s insert/commit wrapped in `try`/`except sqlite3.ProgrammingError` with a dated comment block explaining the full race.
+
+### Tests
+
+3 new tests in `tests/test_search_service.py`: recording a fingerprint after `close()` no longer raises (the exact crash reproduced directly); it logs a warning naming the file; a normal call before `close()` is completely unaffected by the new guard (still round-trips through `file_fingerprint()` exactly as before).
+
+**896/896 passing** (up from 893 in v4.9.91).
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. This one is inherently timing-dependent and hard to trigger by hand (it needs the app to close in a sub-second window right as a background import finishes) -- there isn't a reliable manual repro. The safest verification is: drop a large file into Add Logs, then close the app immediately while it's still importing (the existing Cancel-and-wait behavior in `closeEvent()` should still apply cleanly, same as before this fix) -- confirm the app still closes normally with no crash dialog, same as always.
+3. If you ever do see a "Cannot operate on a closed database" crash again after this build, it's no longer expected -- please send the exact logscan.log tail around the crash so it can be re-opened.
+
+## v4.9.91 -- US-64: Add Logs no longer treats the same file as two different sources (2026-08-27)
+
+US-64 was opened per Gal: "please add US to fix this anomaly," attached to two Add Logs screenshots showing `debug.log`, `complex_network_logs.txt`, `complex_network_logs.json`, and `complex_network_logs.csv` each listed TWICE in one session -- once as "already imported -- unchanged since last import, skipped" (INFO badge), and once freshly re-parsed with a real ERROR badge and record/error counts (e.g. `debug.log -- 154070 records - 6 errors`).
+
+**Root cause, confirmed from code:** `AddLogsView._should_skip_unchanged()` and `SearchService.file_fingerprint()`/`record_file_fingerprint()` looked up and stored the `ingested_files` table's key via a byte-exact string match on whatever path string was passed in (`WHERE source = ?`), with no normalization anywhere. Windows treats file paths case-insensitively and tolerates mixed `/`/`\` separators and redundant `.`/`..` segments -- this app's lookup didn't, so the exact same physical file reached via two differently-spelled paths (a case difference, a separator difference) was recorded as two unrelated sources: one correctly recognized as already-imported, the other treated as brand new and fully re-parsed.
+
+Separately disclosed and NOT part of this fix: the ERROR badge's "N errors" text on the fresh entry is working as designed (it means the file's parsed content includes real ERROR/FATAL-severity records) -- `complex_network_logs.txt`/`.json`/`.csv` are Gal's own known multi-vendor test fixtures that deliberately include a few genuinely critical-severity sample lines. The actual anomaly was purely the duplicate listing, not the error counts themselves.
+
+### The fix
+
+All three of `SearchService`'s fingerprint methods (`file_fingerprint`, `file_content_hash`, `record_file_fingerprint`) now normalize their `source` parameter through one new `_fingerprint_key()` helper before using it as the `ingested_files` table's key: `os.path.normcase(os.path.normpath(path))`. `normcase()` lowercases on Windows (case-insensitive filesystem) and is a no-op on POSIX (case-sensitive); `normpath()` collapses `/` vs `\` separator differences and redundant `.`/`..` segments on both. This only changes the fingerprint table's internal key -- it does not touch `log_records.source` (the value actually displayed/searched/filtered on), so existing search, filtering, and `resync_source.py` behavior is unaffected. Deliberately does NOT resolve symlinks (no `realpath()`) -- that's a different, rarer scenario than the case/separator mismatches this fix targets.
+
+### Files changed
+
+- `logscan_desktop_app/search_service.py` -- new `_fingerprint_key()` helper (with a dated comment block); `file_fingerprint()`, `file_content_hash()`, and `record_file_fingerprint()` all route their `source` parameter through it.
+- `tests/test_search_service.py` -- 6 new tests: redundant-path-segment normalization; case-folding (simulated via monkeypatched `os.path.normcase`, since this sandbox's POSIX filesystem is case-sensitive); the actual US-64 bug reproduced directly (same file, two casings, now recognized as one source); the same for a `/` vs `\` separator difference (simulated via the stdlib's `ntpath` module, deterministic regardless of which OS runs the suite); confirmation that two genuinely different files sharing a filename in different folders still fingerprint independently (the one behavior that must NOT change); and that `file_content_hash()` shares the same normalized key as the other two methods.
+
+### Tests
+
+893/893 passing (up from 887 in v4.9.90): 6 new tests.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Drag in the same file twice via Add Logs (e.g. rename nothing, just drop it twice, or drop it once then drop its containing folder).
+3. Confirm the second drop shows "already imported -- unchanged since last import, skipped" and does NOT show up a second time with a fresh ERROR/INFO badge and record counts.
+4. If you still see a file listed both ways, it's most likely two genuinely different files that happen to share a filename in different folders (which this fix correctly keeps separate) -- check each entry's full path (shown after the em-dash in the row) to confirm.
+
+## v4.9.90 -- US-65: timestamp parsing no longer pays a per-line locale-lookup tax (2026-08-27)
+
+US-65 was opened from a real py-spy dump Gal took against his own live process, 5M+ records into an active HDFS.log import ("stored 20000/20000 records" batches climbing from 7-9s to sustained 12-27s, spiking to 44s as the table grew past 5.2M rows). The dump caught the ingest thread "(active+gil)" here:
+
+```
+normalize (locale.py:403)
+_parse_localename (locale.py:483)
+getlocale (locale.py:597)
+_getlang (_strptime.py:31)
+_strptime (_strptime.py:529)
+_strptime_datetime_datetime (_strptime.py:815)
+_parse_timestamp (normalizer.py:257)
+```
+
+**Root cause:** `datetime.strptime()` calls `locale.getlocale()` at the top of every single invocation, win or lose, purely to decide whether its internal locale-derived format cache needs rebuilding. The 2026-08-25 "last winning format" fix (`_last_format_index`) already cut the number of strptime *attempts* per line from up to 12 down to 1 in the steady state -- but that one remaining, successful call still pays this fixed per-call tax, which has nothing to do with which timestamp shape is actually being parsed.
+
+### The fix
+
+Replaced the strptime-based lookup with a hand-rolled parser for each of the 12 supported timestamp shapes: one compiled regex plus a small function that builds the `datetime` directly from the matched digit groups -- no locale lookup anywhere in that path. The per-thread "last winning format" cache still works exactly as before, now picking which regex to try first instead of which format string. If a value structurally matches a shape but carries a token the hand-parser doesn't specifically recognize (an unrecognized month abbreviation, or a `%Z` timezone name other than the one real, evidenced value "UTC"/"GMT"), it falls back to the real `datetime.strptime()` for that one line only -- correctness is never traded for speed.
+
+**Benchmarked** (200,000 calls on a real timestamp, warm cache both ways): 1.618s for the old warm-cache-but-still-strptime path vs. 0.601s for the hand-parse path -- a ~2.7x reduction in CPU time per timestamp, on every line of every file this app ingests (smaller than the epoch fast path's ~97x, since that fix eliminated up to 11 *failed* calls per line while this one eliminates the *one remaining successful* call's fixed tax -- but still a real, direct win everywhere, not just for Zeek/HPC's epoch-shaped lines).
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_ingestion/normalizer.py` -- 12 new hand-parser functions plus their compiled regexes (`_TIMESTAMP_FAST_PARSERS`), a `_try_timestamp_format()` helper, and `_parse_timestamp()` rewired to use it instead of calling `datetime.strptime()` directly.
+- `tests/test_parse_timestamp_locale_bypass_fastpath.py` -- new file, 8 tests: every one of the 12 known shapes resolves without ever calling `strptime()`; the fallback safety net engages (and still returns the correct answer) for an unrecognized month abbreviation and an unrecognized timezone name; the 2-digit-year century pivot and fractional-second padding match real `strptime()` behavior at their boundary values.
+- `tests/test_parse_timestamp_format_cache.py` -- 2 tests updated: they used to count `strptime()` calls to prove the cache's benefit; now count regex-match attempts against `_TIMESTAMP_FAST_PARSERS`, since a cache hit no longer touches `strptime()` at all.
+- `tests/test_parse_timestamp_epoch_fastpath.py` -- 1 test renamed and flipped: it used to assert a normal named-format timestamp still calls `strptime()`; now asserts the opposite (that's the whole point of this fix).
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.89 -> 4.9.90.
+
+### Tests
+
+887/887 passing (up from 879 in v4.9.89): 8 new tests, 3 existing tests updated to match the new mechanism.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Start a large import (the same kind of multi-million-record HDFS.log import that surfaced this).
+3. Watch `logscan.log`'s `add_records: stored 20000/20000 records in ...s` lines -- the parsing-side contribution to that time should be measurably lower than before, though the insert/WAL-checkpoint cost documented separately (US-40 family) is unaffected by this fix and may still dominate at very large table sizes.
+4. Optional: `py-spy dump --pid <PID>` again during a large import -- the ingest thread should no longer show up inside `locale.py`/`_strptime.py` for any of this app's known timestamp shapes.
+
+## v4.9.89 -- US-63: five Zeek/Bro network log types now supported (dns.log, http.log, files.log, notice.log, weird.log) (2026-08-27)
+
+US-63 was opened while sourcing real evidence for US-60: Gal pointed the device bridge at `C:\Users\galwo\OneDrive\Documents\Log_examples` expecting Hadoop files, and it turned out to hold something else entirely -- 2,000 hash-named subfolders, each a complete Zeek/Bro network capture bundle (likely a malware-sandbox-analysis dataset -- one real sample's `notice.log` shows a genuine `TeamCymruMalwareHashRegistry::Match` hit). Flagged to Gal as a real, unrelated finding rather than folded silently into US-60; he approved opening it ("yes please open USs") and later said "please proceed with the USs."
+
+This app already supported two Zeek log types (`conn.log`, `modbus.log`, both from US-27). Five more, real and evidenced from one actual subfolder staged via the device bridge, were missing: `dns.log`, `http.log`, `files.log`, `notice.log`, `weird.log`. All five share Zeek's standard self-describing TSV shape (`#fields`/`#types` header comments, tab-separated data rows, `-`/`(empty)` for unset fields) -- see `claude/us-63-zeek-dns-http-files-notice-weird-log-format-notes.md` for the real header + first data line captured from each file.
+
+### The fix
+
+Same pattern already established for `conn.log`/`modbus.log` (US-27): one exact-tab-count anchored regex per data-row shape added to `LOG_FORMATS`, reusing the existing generic `#`-directive Zeek meta-line pattern for header/comment lines (no changes needed there -- it already matches any `#path` value). None of these formats carry a native severity field, so each gets a dedicated, real-field-based severity rule in `normalizer.py` -- never guessed from free text:
+
+- `dns.log` -- `rcode_name` (`NOERROR` -> INFO, anything else -> WARN)
+- `http.log` -- `status_code` (5xx -> ERROR, 4xx -> WARN, else -> INFO)
+- `files.log` -- `timedout`/`missing_bytes`/`overflow_bytes` (`T` or nonzero -> WARN, else INFO)
+- `notice.log` -- `actions` substring (ALARM/EMAIL/PAGE/DROP -> ERROR, LOG -> WARN)
+- `weird.log` -- `notice` (`T` -> WARN, `F` -> INFO)
+
+Timestamps needed no new code: Zeek's Unix-epoch-with-fractional-seconds format is already handled by `normalizer.py`'s existing epoch-float fast path (added originally for `zeek_modbus_data_row`, US-27). Message reconstruction recombines each format's real captured fields into one readable string (`normalizer.py`) rather than falling back to the raw tab-separated line, which would render as jumbled text in Log Explorer.
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_ingestion/_vendored_parsers.py` -- 5 new `LOG_FORMATS` entries (`zeek_dns_data_row`, `zeek_http_data_row`, `zeek_files_data_row`, `zeek_notice_data_row`, `zeek_weird_data_row`), with a dated comment block.
+- `logscan_desktop_app/_vendored_ingestion/normalizer.py` -- 5 new message-reconstruction blocks and 5 new severity-fallback blocks, one per format.
+- `tests/test_zeek_dns_http_files_notice_weird_log_format.py` -- new file, 26 tests: real pasted lines used verbatim for format recognition, timestamp, message, and evidenced-severity assertions; synthetic-but-disclosed tests for severity branches not directly seen in the one real sample line per format (same precedent as `zeek_conn_data_row`'s RSTR/RSTOS0/RSTRH tests); a malformed-row defensive test; cross-format collision guards against the existing `conn.log`/`modbus.log` patterns.
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.88 -> 4.9.89.
+
+### Tests
+
+879/879 passing (up from 853): 26 new tests.
+
+**Honestly disclosed caveat:** built and verified from one real header + one real data line per format (pulled from a single actual subfolder via the device bridge), not a complete bulk run across all 2,000 subfolders in that dataset -- the same evidence-scale caveat already carried by `hpc_cluster_numbered_event` and the original US-61 HDFS fix. Worth re-running against more of that dataset if Gal ever points at it again, particularly for any `rcode_name`, `status_code`, or `actions` value not covered by the branches above.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Add any of the five newly-supported Zeek log files (`dns.log`, `http.log`, `files.log`, `notice.log`, `weird.log`, from any of the subfolders in your `Log_examples` dataset) via Add Logs.
+3. In Log Explorer, confirm rows show a real timestamp (not blank/1970), a readable reconstructed message (not a raw tab-separated line), and a real severity other than UNKNOWN.
+4. If any of these files were already ingested under an older build, the usual fingerprint-skip caveat applies: run `resync_source.py --match "<filename>" --yes` (with LogScan closed) and re-add, or drop a not-yet-seen file from the dataset instead.
+
+## v4.9.88 -- US-60: YARN container-diagnostics and JVM thread-dump lines no longer fragment into bogus UNKNOWN records (2026-08-26)
+
+US-60 was opened on Gal's "Please open US to add support hadoop logs lines," with a screenshot of `container_1445182159119_0018_02_000001.log` showing UNKNOWN-severity rows with messages "Container killed on request. Exit code is 137" / "Container exited with a non-zero exit code 137". It stayed blocked until Gal uploaded a real, complete `Hadoop.zip` (978 real `container_*.log` files across 55 real applications, 49MB, 183,274 total records) -- including the exact file from the original screenshot.
+
+**Root cause: NOT a missing `LOG_FORMATS` pattern.** 98.7% of every file already parses correctly via the existing `log4j_style_level_bracket_thread` pattern (shipped v4.9.23). This is the same class of bug as the Kryo `Serialization trace:` fix (US-39, v4.9.45): two real, fixed-shape continuation blocks have no leading whitespace and matched nothing in `_CONTINUATION_PATTERNS`, so each line became its own standalone unrecognized/UNKNOWN record instead of folding into the real, already-correctly-parsed log4j header line above it:
+
+1. A YARN container-kill diagnostics pair (716 occurrences each across the real zip): `"Container killed on request. Exit code is <N>"` / `"Container exited with a non-zero exit code <N>"`, always immediately following a `"Diagnostics report from attempt_...: Container killed by the ApplicationMaster."` line.
+2. A JVM jstack-style thread dump's two unindented header shapes (~50 occurrences): `"<N> active threads"` and `"Thread <N> (<name>):"` -- every indented line under each thread block (`  State:`, `  Stack:`, indented frames) already folded correctly via the existing generic-whitespace continuation rule; only these two header shapes didn't.
+
+### The fix
+
+Two new patterns added to `_CONTINUATION_PATTERNS` in `parser_layer.py` for the container-kill pair (exit code generalized to `\d+`, since only 137 was observed in this real data but the field is clearly variable), and two more for the thread-dump header shapes. No changes needed to `_vendored_parsers.py` or `normalizer.py` -- the header lines these continuations attach to were already parsed correctly.
+
+**Verified against the COMPLETE real 978-file, 183,274-record zip** (not a sample): before this fix, 2,377 records (1.30%) were unrecognized with a non-blank message; after, 0. Genuinely blank lines still correctly land as their own `blank_line`-tagged records (US-46), unaffected.
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_ingestion/parser_layer.py` -- 4 new `_CONTINUATION_PATTERNS` entries, with a full dated comment block.
+- `tests/test_hadoop_yarn_container_killed_and_thread_dump_grouping.py` -- new file, 8 tests, using real excerpted lines from Gal's uploaded zip verbatim.
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.87 -> 4.9.88.
+
+### Tests
+
+853/853 passing (up from 845): 8 new tests.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Re-ingest any of your real `container_*.log` files (or the whole `Hadoop.zip` set) via Add Logs.
+3. In Log Explorer, confirm the "Container killed on request..."/"Container exited with a non-zero exit code..." lines no longer appear as their own UNKNOWN-severity rows -- they should now be part of the "Diagnostics report from attempt_...: Container killed by the ApplicationMaster." record's detail (visible in the Record Detail panel's stack-trace area when you click that row).
+4. If your files were already ingested before this fix (same dedup-on-reingest caveat documented elsewhere in this file), you'll need to run `resync_source.py` against them and re-add, or the old fragmented rows will keep showing their pre-fix severity.
+
+## v4.9.87 -- US-61: HDFS.log (DataNode/NameNode) format now parses with real severity, not UNKNOWN (2026-08-26)
+
+US-61 opened on Gal's "Please add US to add support in hdfs.log parsing," then sat blocked -- confirmed still open when he asked "does hdfs.log was fixed already" -- on getting a real sample of his actual HDFS.log lines (see `claude/us-61-hdfs-datanode-namenode-log-format-notes.md`). Gal then pasted two large, real excerpts of actual HDFS.log lines (not a screenshot, not a guess), the second one labeled "hdfs example". Both are the standard LogHub/loghub public HDFS_v1 dataset shape: Apache Hadoop HDFS DataNode/NameNode (`FSNamesystem`) log output covering block-replication activity, e.g.:
+
+```
+081109 203518 143 INFO dfs.DataNode$DataXceiver: Receiving block blk_-1608999687919862906 src: /10.250.19.102:54106 dest: /10.250.19.102:50010
+081109 203518 35 INFO dfs.FSNamesystem: BLOCK* NameSystem.allocateBlock: /mnt/hadoop/mapred/system/job_200811092030_0001/job.jar. blk_-1608999687919862906
+081111 082109 24259 INFO dfs.DataNode$DataTransfer: 10.250.10.6:50010:Transmitted block blk_-1608999687919862906 to /10.250.10.6:50010
+```
+
+Shape: `<YYMMDD> <HHMMSS> <PID> <LEVEL> <component>: <message>` -- a 6-digit date, 6-digit time (no separators within either half), a variable-length numeric PID/thread token, a level word, a single whitespace-free component/logger token ending in `:` (including Java inner-class names with a literal `$`, e.g. `dfs.DataNode$DataXceiver`), then free-text message.
+
+### The fix
+
+- New `hdfs_datanode_namenode_log` entry in `LOG_FORMATS` (`_vendored_ingestion/_vendored_parsers.py`), with named groups `timestamp`, `pid`, `level`, `logger`, `message`.
+- New `_TIMESTAMP_FORMATS` entry in `normalizer.py`: `"%y%m%d %H%M%S"` (e.g. `"081109 203518"`). Nothing existing covered a 2-digit-year, no-separator-within-each-half shape. Same century-pivot behavior already relied on for `spark_log4j_slash_timestamp`'s `"%y/%m/%d %H:%M:%S"` applies (Python's `%y`: 00-68 -> 2000-2068), which correctly resolves `"08"` -> 2008 for this dataset.
+- `level` accepts the full standard Hadoop/log4j vocabulary (`INFO|WARN|WARNING|ERROR|FATAL|DEBUG`) even though only `INFO` was directly observed in both real samples -- same reasoning already used for `openstack_nova_service_log`: it's the literal vocabulary this log family's own log4j config can emit, and `_SEVERITY_ALIASES` already maps every one of those tokens correctly, so accepting them costs nothing.
+
+**Honestly disclosed, same caveat class as `hpc_cluster_numbered_event`:** verified against both of Gal's real pasted samples (100% matched, all INFO) but NOT against a complete uploaded HDFS.log file -- built from representative real excerpts, not a full file. Worth re-testing against the real file once Gal can upload one, particularly if it turns out to contain a level other than INFO or a component name not seen in either sample.
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_ingestion/_vendored_parsers.py` -- new `hdfs_datanode_namenode_log` format entry, with a full dated comment block.
+- `logscan_desktop_app/_vendored_ingestion/normalizer.py` -- new `"%y%m%d %H%M%S"` entry in `_TIMESTAMP_FORMATS`.
+- `tests/test_hdfs_datanode_namenode_log_format.py` -- new file, 9 tests, using Gal's real pasted sample lines verbatim as fixtures.
+- `tests/test_parse_timestamp_format_cache.py` -- added the new timestamp shape to the existing mutual-exclusivity check's example list (it asserts 1 example per `_TIMESTAMP_FORMATS` entry).
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.86 -> 4.9.87.
+
+### Tests
+
+845/845 passing (up from 836): 9 new tests in `tests/test_hdfs_datanode_namenode_log_format.py`, plus 1 existing test updated (`test_parse_timestamp_format_cache.py`) for the new timestamp format entry.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Ingest your real `HDFS.log` file via Add Logs.
+3. In Log Explorer, confirm lines from that file no longer show severity UNKNOWN / format "unrecognized" -- they should show INFO (or whatever real level each line carries) and format `hdfs_datanode_namenode_log`.
+4. Spot-check a few records' timestamps in the results table -- confirm the year reads as 2008 (or whatever year your real file's `YYMMDD` values encode), not 1908/2108, and the date/time otherwise matches the raw line (e.g. `081109 203518` -> 2008-11-09 20:35:18).
+5. If any lines in your real file still come back "unrecognized" (e.g. a level word other than INFO, or a component/message shape not covered above), please paste a few of those specific lines -- that's the fastest way to close the gap the sample-only caveat above flags.
+
+## v4.9.86 -- Alert Center: nudge the top-level window too, not just the list widgets (2026-08-26)
+
+Asked directly whether resizing the window still fixes the missing-buttons recurrence: **"yes resizing the alerts window fix the missing buttins issue"** -- confirmed AGAIN, on v4.9.82, which already shipped v4.9.81's automated list-widget-level resize nudge. That the bug still needed a real window resize to clear, even with the automated nudge already running on every render, is direct evidence the nudge wasn't reaching the actual gap: it only resizes `self.alerts_list`/`self.history_list`, not the window Gal actually drags.
+
+### Why that's not the same thing
+
+Dragging the window's edge forces Qt to re-run layout for the WHOLE widget chain, top-down: `MainWindow` -> `QStackedWidget` -> `AlertsView` -> `QTabWidget` -> each `QListWidget` -> every row's item widget. Resizing just the list widgets only forces a relayout of items *within* an already-correctly-sized list -- if the real gap sits a level higher (this view's own geometry, or the tab widget's, never having been fully propagated during a live re-render), nudging the list widgets alone can't reach it.
+
+### The fix
+
+`_render_lists()` now also nudges `self.window()` -- the real top-level `MainWindow` once this view is embedded in it -- through the same "+1px, then immediately back" resize, right after the existing list-widget nudges. Same guard (a no-op before the window has real on-screen geometry). This is the most literal possible automation of the exact action Gal has now confirmed twice actually works, rather than a guess at which level of the widget tree is equivalent.
+
+**Still honestly disclosed:** the same sandbox-vs-real-desktop gap noted in v4.9.81 applies here too -- headless Qt in this environment doesn't reproduce a real window manager's resize-driven geometry propagation faithfully enough to prove this closes the gap end-to-end. What's verified here is that the nudge fires correctly (a unit test confirms the resize-and-back pair happens on `self.window()`), not that it eliminates the clipping on Gal's real machine -- that needs his own confirmation after restarting.
+
+### Files changed
+
+- `logscan_desktop_app/views/alerts_view.py` -- `_render_lists()` gained a second nudge block, after the existing list-widget one, targeting `self.window()`.
+- `tests/test_alerts_view.py` -- 1 new test, `test_render_lists_also_nudges_the_top_level_window`, mirroring the existing list-widget nudge test's approach.
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.85 -> 4.9.86.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+836/836 passing (up from 835): 1 new test in `tests/test_alerts_view.py`.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Watch for the missing-buttons bug over the next few days of normal use, especially during a long import (the same trigger as both prior recurrences).
+3. If it still happens: please note whether resizing the window still fixes it in that moment (confirms the mechanism is still the same one) and roughly what was on screen/running at the time -- that's the next diagnostic step if this doesn't fully close it.
+4. If it does NOT happen again under the same conditions that used to trigger it (a long import running while Alert Center is open and live-updating), that's the strongest confirmation available that this closes the gap.
+
+**2026-08-26 addendum:** Gal reported "alerts bug reproduced in 4.9.85" with a screenshot, i.e. on the build that has v4.9.81's list-widget-level nudge but NOT this v4.9.86 window-level nudge -- exactly the build/fix combination this section's own root-cause analysis predicts would still show the bug. This is consistent evidence for (not yet proof of) the diagnosis above, not a new data point against it. v4.9.86 itself has been built, tested (836/836 passing), and delivered to Gal as a file, but per his explicit "please don't update my env," it has NOT been pushed to his device -- that needs a fresh go-ahead from him first.
+
+## v4.9.85 -- US-62: context-lines index build no longer races itself across concurrent row clicks (2026-08-26)
+
+**Same live `py-spy dump` that confirmed v4.9.84 (below) also caught a second, unrelated mechanism live**: two separate threads both inside `ensure_context_lines_index()` (`schema.py`) at the same moment. Gal's own `logscan.log` from that window confirms it directly:
+
+```
+ensure_context_lines_index: built idx_log_records_source_line in 214.541s
+context_lines: 301 records in 0.004s (source='C:/LocalLOGS/HDFS_v1.zip/HDFS.log' target_line=4800000)
+ensure_context_lines_index: built idx_log_records_source_line in 214.770s
+context_lines: 301 records in 0.006s (source='C:/LocalLOGS/HDFS_v1.zip/HDFS.log' target_line=4800000)
+_on_row_clicked: full click->detail cycle took 214.913s
+_on_row_clicked: full click->detail cycle took 217.347s
+```
+
+The SAME one-time index build ran twice, back to back, 0.2s apart -- each paying the full ~215s cost. This is not a crash or data-corruption risk (the v4.9.15 `CREATE INDEX IF NOT EXISTS` fix already made a race like this safe from that angle), but it is real, avoidable wasted time: Gal's second row click that day took 217.347s end-to-end for what should have been a near-instant lookup once the index already existed.
+
+### Root cause
+
+Each row click that needs a context-lines lookup runs on its own `ContextLinesWorker` background thread, and each worker opens its **own separate** SQLite connection to the same on-disk database (deliberately -- see `context_lines_worker.py`'s own docstring for why). `ensure_context_lines_index()`'s existence check is a plain, uncoordinated `sqlite_master` read: if two clicks land close together, both connections can pass that check (see "index doesn't exist yet") before either has committed its own build, so both proceed to build it, one after the other, each paying the full cost.
+
+This is exactly the kind of reentrancy the app's own nested-QEventLoop design (v4.9.15, used so a slow background lookup doesn't freeze the window) makes possible in the first place -- see v4.9.84's writeup and the "cross-view nested-search reentrancy" note under US-58 for the same underlying shape recurring in different code paths across this project.
+
+### The fix
+
+A new in-process lock, one per database file path (`_context_lines_index_lock_for()`, keyed via `PRAGMA database_list` so unrelated databases -- e.g. separate `:memory:` connections in tests -- never serialize against each other). `ensure_context_lines_index()` now acquires this lock before its existence check. The first caller still pays the real, unavoidable ~215s build cost the first time. The second caller now blocks on this lock instead of racing SQLite's own write lock -- once the first caller finishes and releases it, the second's existence check (still the very first thing it does after acquiring the lock) sees the index already exists and returns immediately. Net effect: the second click still waits behind the first build in progress (nothing eliminates that -- the index genuinely isn't built yet), but it no longer pays a SECOND full ~215s build on top of it.
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_storage/schema.py` -- new `_CONTEXT_LINES_INDEX_LOCKS` / `_CONTEXT_LINES_INDEX_LOCKS_GUARD` module-level state, new `_context_lines_index_lock_for()` helper, `ensure_context_lines_index()` now wraps its body in the per-db-path lock.
+- `tests/test_context_lines_index_lazy_build.py` -- 3 new tests: the lock is shared across connections to the same db path, separate for different db paths, and (the core regression test) a real two-thread concurrency test confirming `CREATE INDEX` executes only once even when both threads' pre-checks would otherwise race.
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.84 -> 4.9.85.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+835/835 passing (up from 832): 3 new tests in `tests/test_context_lines_index_lazy_build.py`. The one pre-existing, unrelated flaky test disclosed under v4.9.83/84 (`test_two_concurrent_ingest_style_writers_never_overlap_inside_the_write_path`, a race in that test's own two-real-threads setup) did not reproduce during this run.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Reproduce the original trigger as closely as possible: right after upgrading (so the index genuinely needs to be built fresh), click two different result rows in quick succession in Log Explorer, ideally in different source files, while a large import is running in the background.
+3. Check `logscan.log`: you should see `ensure_context_lines_index: built idx_log_records_source_line` logged only ONCE, not twice, even if you clicked quickly. The second click's own `_on_row_clicked: full click->detail cycle took ...` line should be close to whatever the first build's total time was (it still has to wait for that same build), not roughly double it.
+4. Once the index exists, click through several more rows quickly -- each `_on_row_clicked` cycle should now be fast (well under a second), same as before this index was ever needed.
+
+## v4.9.84 -- bound the ROW-FETCH half too, via `_ROW_FETCH_SCAN_CAP` -- direct py-spy confirmation (2026-08-26)
+
+**Right after v4.9.83 shipped, Gal sent a live `py-spy dump` of his own running app**, catching the exact mechanism in the act, two threads at once:
+
+```
+Thread 1400 (active)
+    _search (logscan_desktop_app\search_service.py:1147)
+    search (logscan_desktop_app\search_service.py:981)
+    run (logscan_desktop_app\search_worker.py:57)
+Thread 40944 (idle)
+    checkpoint_wal_truncate_with_retry (...\schema.py:165)
+    _add_records_locked (...\search_service.py:630)
+    add_records (...\search_service.py:532)
+    ... (streaming ingest call chain) ...
+```
+
+Line 1147 (in the v4.9.82 code Gal was actually running) was the exact broad-filter row-fetch query -- `SELECT * FROM log_records lr WHERE {where_sql} ORDER BY lr.ingested_at DESC LIMIT ?` -- caught actively executing at the same instant the import thread was stuck retrying its post-insert WAL checkpoint. Live logs from the same window showed this escalating in real time as the match count grew: `search: ... 1996/78067 matches in 1483.086s`, then `2000/3422491 matches in 50.515s`, then `.../3562491 matches in 170.706s`, with `add_records: WAL checkpoint after large insert finished in 206.471s` right alongside it.
+
+This is exactly the "honestly NOT fixed here" half flagged in v4.9.83's own writeup -- confirmed live, not just benchmarked.
+
+### Investigation
+
+Confirmed directly against the same real 11M-row benchmark database: **neither** `ORDER BY ingested_at DESC` **nor** `ORDER BY rowid DESC` avoids the blocking sort once the planner has committed to `MULTI-INDEX OR` for the WHERE clause -- the union of the two index scans doesn't come out in rowid order either. A plain `LIMIT` on that query (even with no ORDER BY change) still can't stop early: it was measured **slower** than today's query (101s at a 50,000-row LIMIT, vs. the original's own cost) because the sort has to fully complete before any row can be returned, and only then does `LIMIT` trim the output.
+
+### The fix
+
+`_bounded_rows()` forces SQLite away from the OR-indexed plan entirely, using `NOT INDEXED` on `log_records` combined with capping the **input** (not the output): an inner `SELECT * FROM log_records NOT INDEXED ORDER BY rowid DESC LIMIT ?` subquery, confirmed via `EXPLAIN QUERY PLAN` to produce a plain `SCAN log_records` -- no sort operator at all, since a rowid-keyed B-tree can be walked backward directly. The outer query then applies the real filter and the real `ORDER BY ingested_at DESC` / final `LIMIT` against only that bounded subset. Verified: 0.03s / 0.09s / 0.21s in this sandbox for scan caps of 50,000 / 200,000 / 500,000 rows -- a real, linear, predictable cost ceiling that cannot degrade into minutes, unlike the old query.
+
+This bounded path is used **only** once `_bounded_count()` (v4.9.83) has already confirmed the query is broad (`true_total` capped at `_TOTAL_MATCHES_SCAN_CAP`) -- an ordinary, narrow search is completely unaffected and keeps its exact, guaranteed most-recent-first ordering unchanged.
+
+**Honestly disclosed trade-off:** the bounded path scans the most recent `_ROW_FETCH_SCAN_CAP` (100,000) rows by rowid, then filters and sorts only that window. For Gal's own real problem-view queries (broad, dense, growing) this is expected to almost never under-return -- but in the extreme case where a broad query's matches are concentrated in much older data outside that window, the shown page could have fewer than `limit` rows even though `total_matches` reports many more exist. Same "shown count can honestly be less than the reported floor" precedent this file's own tag-hiding branch already uses -- not a new kind of imprecision, and exactly the trade-off Gal signed off on before this was built.
+
+### Files changed
+
+- `logscan_desktop_app/search_service.py` -- new `_ROW_FETCH_SCAN_CAP` constant and `_bounded_rows()` method; `_search()`'s Field/FieldIn-only branch now calls it whenever `_bounded_count()` reports a capped total, instead of the plain sorted fetch.
+- `tests/test_search_service.py` -- 3 new tests: `test_search_uses_bounded_row_fetch_when_total_matches_is_capped` (confirms the `NOT INDEXED` query runs via `set_trace_callback`), `test_search_does_not_use_bounded_row_fetch_below_the_scan_cap` (confirms narrow queries are unaffected), `test_bounded_row_fetch_returns_rows_ordered_by_recency` (confirms the bounded path still returns correctly-ordered, correct results).
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.83 -> 4.9.84.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+832/832 passing (up from 829): 3 new tests in `tests/test_search_service.py`.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Run your default problem-view search (or any broad OR'd filter) against your real, large, actively-growing database.
+3. If `total_matches` is capped (status line says "at least 50,000" or similar), the search itself should now return quickly -- no more multi-minute stalls, and no more `add_records` stalls piling up behind it waiting for the WAL checkpoint.
+4. The shown page should still look like your most recent matching records. If you ever notice a broad search's results looking oddly old/sparse (fewer rows than expected, or clearly missing very recent activity you know exists), that would mean the bounded window under-returned -- please flag it with the exact query and roughly how large your database was at the time.
+
+## v4.9.83 -- bound the COUNT half of a broad Log Explorer search's cost via `_TOTAL_MATCHES_SCAN_CAP` (2026-08-26)
+
+**Gal confirmed the "second, separate, still-open issue" flagged at the bottom of v4.9.82's own writeup below**: asked what was running during the two multi-hour `add_records` stalls (3633.820s, 14448.558s), his answer was "only search was running" / "and imports" -- confirming this is the same mechanism `ensure_query_planner_stats()`'s v4.9.80 writeup already documented (a long-running search holds a WAL read snapshot open for its whole duration, so the concurrent import's own checkpoint can't truncate the WAL until the search finishes, and every subsequent insert gets slower for as long as that takes) -- just recurring worse, at bigger scale.
+
+Gal then uploaded a fresh, real `logscan.log` with new, sharper evidence:
+
+```
+search: 1996/78067 matches in 1483.086s   (~24.7 minutes)
+search: 1996/78118 matches in 1567.318s   (~26.1 minutes)
+```
+
+Both for his own default problem view, `severity:unknown or severity:n/a` -- a query matching only ~78,000 of ~11 million rows (a highly selective ~0.7%), yet still taking over 24 minutes each time, with every fix through v4.9.82 already in place and running (ANALYZE stats present and fresh, `is_reference_file` correctly indexed and backfilled -- confirmed directly in this same log: `ensure_reference_file_index: backfilled is_reference_file on 0 existing row(s) in 0.000s`, i.e. already done in an earlier session).
+
+### Investigation
+
+Confirmed directly against a real 11-million-row benchmark database, built with the exact same index/stats setup (`is_reference_file` column + index, `ANALYZE` run): `EXPLAIN QUERY PLAN` on this query's shape (`severity = ? OR is_reference_file = 1`, `ORDER BY ingested_at DESC LIMIT`) shows:
+
+```
+MULTI-INDEX OR
+  SEARCH lr USING INDEX idx_log_records_severity (severity=?)
+  SEARCH lr USING INDEX idx_log_records_is_reference_file (is_reference_file=?)
+USE TEMP B-TREE FOR ORDER BY
+```
+
+SQLite correctly uses both indexes to find every matching row (no full table scan) -- but since neither index returns rows in `ingested_at` order, it **must** fully materialize and sort every single matching row in a temp B-tree before `ORDER BY`/`LIMIT` can trim the result down to a page. A sort is a *blocking* operator: it cannot emit a single output row until it has consumed all of its input. Its cost scales with the **total match count**, not with how few rows are ever actually shown -- confirmed directly: an unbounded exact `COUNT(*)` of a ~2.8-million-row match took 1.38s in this sandbox; the equivalent row-fetch with `ORDER BY ... LIMIT` took over 19s for the same query, and a simpler single-index variant with only 78,000 matches (mirroring Gal's real match count) still took 0.18s in this sandbox alone for the row-fetch -- these numbers, run through this project's own repeatedly-confirmed real-disk-is-30-300x-slower-than-this-sandbox gap, land squarely in the range of Gal's real 1483s/1567s.
+
+This is a genuinely different mechanism from every earlier search-slowness fix in this project's history (v4.9.3's `COUNT(*) OVER()` double-evaluation, v4.9.7's no-filter full-table count, v4.9.68's broad-filter COUNT/SELECT split, v4.9.73's `is_reference_file` indexing, v4.9.80's ANALYZE stats) -- every one of those was about avoiding *redundant* work or a *misestimated* query plan. This one is a fundamentally blocking SQL operator that no amount of avoiding redundant work routes around.
+
+### The fix (partial, honestly scoped)
+
+Added `_TOTAL_MATCHES_SCAN_CAP = 50_000` and a new `SearchService._bounded_count()` method, used in place of the old unbounded `self._count(clauses)` call for any Field/FieldIn-only ("BROAD-FILTER FIX"-eligible) query. The new query has **no `ORDER BY`** -- confirmed via `EXPLAIN QUERY PLAN` that this lets SQLite stop the instant it finds `_TOTAL_MATCHES_SCAN_CAP` matching rows, regardless of which index/OR strategy the planner picks, dropping the same 2.8-million-row-match COUNT from 1.38s to 0.007s in this sandbox (roughly 200x faster) -- and scales cheaply and linearly below that (0.03s at the cap itself).
+
+If the true match count is below the cap, this returns the exact number (unaffected -- SQLite simply runs out of matching rows first). Only a query whose true match count meets or exceeds the cap gets a floored, approximate result -- and Explorer's own existing "Showing N of **at least** M matching records" wording (`explorer_view.py`, already in place for the no-filter and tag-hiding cases) already renders that honestly, with **zero UI changes needed**.
+
+**Honestly scoped, not the whole fix:** this only bounds the COUNT half of the query. The actual page of ROWS returned to Explorer pays the identical "sort everything before LIMIT" cost, confirmed in the same benchmark to be the larger share of the real 1483s/1567s. Bounding that side safely requires deciding what "a page of results" means once the exact most-recent matches can no longer be guaranteed without the full sort -- a real trade-off, explicitly **not yet approved**, flagged to Gal directly rather than silently changed. Asked and confirmed only the COUNT-bounding half described above before building it.
+
+### Files changed
+
+- `logscan_desktop_app/search_service.py` -- new `_TOTAL_MATCHES_SCAN_CAP` constant (full writeup in its own comment) and `_bounded_count()` method; `_search()`'s Field/FieldIn-only branch now calls it instead of the old unbounded `self._count(clauses)`.
+- `tests/test_search_service.py` -- 3 new tests: `test_bounded_count_query_has_no_order_by` (confirms the query shape via `set_trace_callback`), `test_search_reports_the_exact_total_when_below_the_scan_cap`, `test_search_caps_total_matches_and_reports_at_least_above_the_scan_cap` (inserts 50,500 real matching records and confirms the reported total is exactly the 50,000 cap, not 50,500).
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.82 -> 4.9.83.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+829/829 passing (up from 826): 3 new tests in `tests/test_search_service.py`. (One pre-existing test, `test_two_concurrent_ingest_style_writers_never_overlap_inside_the_write_path`, failed once with a `database is locked` error during a full-suite run but passed 3/3 in isolation immediately after -- a genuine race in that test's own two-real-threads setup, unrelated to this change; not touched here.)
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. Run your default problem-view search (`severity:error or severity:warn or severity:unknown or severity:n/a`, or any broad OR'd filter) against your real, large database.
+3. If the true match count is very large, the status line should now say "Showing 2,000 of at least 50,000 matching records" (or similar) rather than an exact multi-million number -- and the search itself should return noticeably faster than before, though **not necessarily instant**, since the row-fetch half of the cost (see above) is not bounded by this fix yet.
+4. Please let me know whether this cuts the search time meaningfully, and whether you'd like the row-fetch half addressed next (it's the bigger remaining cost, but fixing it means accepting the same kind of "at least/approximate" trade-off for which rows get shown, not just the total count).
+
+## v4.9.82 -- real regression fix: bound the v4.9.80 ANALYZE fix's own cost via `PRAGMA analysis_limit` (2026-08-26)
+
+**A real, disclosed regression in v4.9.80/v4.9.81's own fix, found from Gal's live logscan.log while `conn.log` was still importing overnight.** Two lines that should never have been possible if v4.9.80's own honest disclosure had been fully borne out:
+
+```
+add_records: periodic ANALYZE log_records finished in 1068.704s
+...
+add_records: periodic ANALYZE log_records finished in 337.795s
+```
+
+Nearly 18 minutes, then 5.6 minutes, for a statistics refresh that v4.9.80's own writeup called "cheap enough at this scale that a staleness check would cost about as much as just doing the work." That claim was wrong at Gal's real scale, and this is directly why: `_add_records_locked()` runs this ANALYZE call synchronously, holding `_ADD_RECORDS_WRITE_LOCK` for its entire duration -- an 18-minute ANALYZE is itself a new multi-minute ingest stall, the exact class of problem this whole investigation started out trying to fix.
+
+### Root cause
+
+An unbounded `ANALYZE log_records` does a real full-table scan per index -- this table has 7 B-tree indexes plus FTS5, so that's several real full passes over the whole table. A synthetic 11-million-row benchmark in this sandbox (the same database file built for v4.9.80's own benchmark) measured this at 29.671s -- worse than the 3.856s originally reported for the same operation, and still nowhere near Gal's 1068.7s/337.8s. This confirms, with real evidence, the disk-I/O gap v4.9.80's own writeup flagged as an *unconfirmed* risk ("a real disk-I/O component ... that this sandbox doesn't reproduce") -- it wasn't hypothetical. It's real, and roughly 30-300x worse than anything measurable here.
+
+### The fix
+
+`PRAGMA analysis_limit=1000` set immediately before every `ANALYZE log_records` call, at both call sites (`ensure_query_planner_stats()`'s one-time bootstrap and `_add_records_locked()`'s periodic refresh) -- SQLite's own documented mechanism (available since 3.32.0) for bounding ANALYZE to a fixed sample size per index instead of a full scan; SQLite's own docs recommend pairing this exact pragma with periodic re-analysis of a large, growing table.
+
+**Verified directly, not assumed:** against the same real 11-million-row synthetic database, `analysis_limit=1000` cut ANALYZE's cost from 29.671s to **0.002s** in this sandbox -- a ~15,000x reduction -- while still producing real, usable statistics (confirmed: `sqlite_stat1` still gets populated with real values). 1,000 sampled rows per index is plenty to tell the query planner "this column is highly selective" vs. "this matches almost everything," which is the only distinction that mattered for the original v4.9.80 bug -- it was never about knowing exact row counts, just avoiding a catastrophically wrong query plan.
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_storage/schema.py` -- `ensure_query_planner_stats()` now sets `PRAGMA analysis_limit=1000` before its bootstrap `ANALYZE`; docstring updated with the full real-evidence writeup.
+- `logscan_desktop_app/search_service.py` -- `_add_records_locked()`'s periodic re-ANALYZE now sets the same pragma before its own `ANALYZE` call; both comments updated.
+- `tests/test_query_planner_stats.py` -- 2 new tests, both using `set_trace_callback` to confirm `PRAGMA analysis_limit` is actually issued, in the right order, before each of the two `ANALYZE` call sites.
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.81 -> 4.9.82.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+826/826 passing (up from 824): 2 new tests in `tests/test_query_planner_stats.py`.
+
+### Manual test steps (for Gal)
+
+1. Restart the app (loads this fix).
+2. During a long import, watch for `add_records: periodic ANALYZE log_records finished in X.XXXs` when it next fires (every ~1,000,000 records) -- it should now be well under a second, not multiple minutes.
+3. If you still see a multi-minute or multi-hour `add_records: stored 20000/20000 records in X.XXXs` line that is NOT immediately followed by a "periodic ANALYZE" line, that is a SEPARATE, still-open issue (see the note below) -- please flag it with whatever you were doing at that moment (a search running in Explorer, Alert Center open, etc.).
+
+### A second, separate, still-open issue -- flagged honestly, not yet fixed
+
+The same log excerpt that surfaced the ANALYZE regression also shows two much larger outliers that this fix does **not** address:
+
+```
+add_records: stored 20000/20000 records in 3633.820s   (~1 hour)
+add_records: stored 20000/20000 records in 14448.558s  (~4 hours)
+```
+
+Neither is adjacent to an ANALYZE log line -- these are the raw `insert_many()` time itself, confirmed by where the elapsed-time log statement sits in the code relative to the ANALYZE/checkpoint blocks (it's logged first, before either). This is the same "something holds a long-lived WAL read snapshot open, blocking checkpoint truncation and slowing every subsequent write" mechanism this whole investigation originally found (the search-vs-checkpoint bug) -- still recurring, and now worse than the original 3.03-hour outlier that started this investigation. v4.9.80/v4.9.81 made ordinary searches much faster when they run, but did not eliminate whatever is still holding a snapshot open for hours at a time. Not yet root-caused against direct evidence of what was running during those two specific windows (08:03 and 12:08) -- needs Gal's confirmation of what he was doing at those times (a live Explorer search left running, Alert Center open, anything else reading heavily) before a further fix can be proposed with confidence, per this project's "confirm before fix" discipline.
+
+## v4.9.81 -- Alert Center: automate the "resize fixes the missing buttons" workaround (2026-08-26)
+
+Gal, after upgrading to v4.9.80 and confirming the ANALYZE fix's real
+performance win: **"its the missing alert button bug came back"** -- a
+recurrence of the same symptom v4.9.66/the 2026-08-24 fix addressed
+(Acknowledge/Resolve/Manage Rules buttons absent from Alert Center).
+
+### Investigation
+
+A full re-read of `alerts_view.py` confirmed every part of the existing
+fix is still present and correctly wired, in every code path: `__init__`'s
+`layout().activate()`, `_render_lists()`'s `doItemsLayout()` calls, the
+2026-08-24 stale-item-widget-detach fix
+(`_clear_list_widget_with_item_widgets()`), and the conditional
+Acknowledge-button logic in `_add_active_row()`. Nothing had regressed in
+the code itself.
+
+Follow-up questions to Gal narrowed down what was different this time:
+resizing the window makes the buttons reappear again (same symptom as
+the original bug), and it happened **while a large import was actively
+running** -- i.e. on a live `resultsChanged`-driven re-render of an Alert
+Center that was already on screen (his own `logscan.log` shows
+`add_records` completions, each one firing `resultsChanged`, roughly
+every 8-10s during a long ingest) -- not on first construction, which is
+the one case the existing 2026-08-24 regression tests actually exercise.
+
+**Honest disclosure:** several headless (`QT_QPA_PLATFORM=offscreen`)
+experiments were run to try to pin the exact remaining Qt timing
+mechanism (leading theory: a word-wrap/heightForWidth-dependent
+`sizeHint()` computed before a row widget has ever been given a real
+column width). These gave inconsistent, untrustworthy results -- the
+offscreen test platform doesn't reproduce a real window manager's
+resize-driven geometry propagation faithfully enough to trust either
+way. Same category of sandbox-vs-real-desktop gap already disclosed for
+the v4.9.80 ANALYZE benchmark. Rather than guess at Qt internals that
+couldn't be verified here, the fix below directly automates Gal's own
+**confirmed, working** resize workaround instead of depending on the
+exact mechanism.
+
+### The fix
+
+`_render_lists()` now nudges both `alerts_list` and `history_list` through
+a real resize (out one pixel, then immediately back) right after adding
+every row and calling `doItemsLayout()` -- on every render, not just at
+construction. This forces the same underlying Qt resize-driven relayout
+pass a manual window resize does, automatically, instead of requiring
+Gal to trigger it by hand every time. Guarded to be a no-op before either
+list widget has ever been given real on-screen geometry (nothing to
+nudge yet -- initial construction is already covered by `__init__`'s own
+`layout().activate()`).
+
+This is **not presented as a proven fix** for the exact mechanism -- it's
+a low-risk, evidence-grounded mitigation (it replicates something Gal
+directly confirmed works) shipped while the precise Qt internals remain
+unconfirmed in this sandbox.
+
+### Files changed
+
+- `logscan_desktop_app/views/alerts_view.py` -- `_render_lists()` gained
+  the resize-nudge block after its existing `doItemsLayout()` calls.
+- `tests/test_alerts_view.py` -- 2 new tests: one shows the view for real
+  (unlike the existing 2026-08-24 tests, which deliberately never show
+  it) and triggers a live `_rebuild()` to cover the specific moment Gal's
+  logs point at; the other confirms the resize-nudge itself actually
+  fires on a normal render.
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.80 -> 4.9.81.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+824/824 passing (up from 822): 2 new tests in `tests/test_alerts_view.py`.
+
+### Manual test steps (for Gal)
+
+1. Start (or continue) a long import so `resultsChanged` fires
+   repeatedly in the background.
+2. While it's running, navigate into Alert Center and stay on it for at
+   least one full ingest-chunk cycle (roughly 8-10s per your own logs) so
+   at least one live rebuild happens while you're looking at it.
+3. Confirm Acknowledge/Resolve buttons on active rows, and the "Manage
+   Rules…" button in the header, are all visible without needing to
+   resize the window.
+4. If it still happens: please note whether it's EVERY row or only
+   alerts that appeared/changed while you were already on the page --
+   that would help narrow the remaining mechanism further, since this
+   fix is disclosed as a mitigation, not a confirmed-root-caused cure.
+
+### Delivery
+
+Not yet pushed to Gal's machine -- awaiting his go-ahead, same as every
+other change this session.
+
+### Note on the master backlog doc
+
+Filed as a plain bug fix, same convention as v4.9.80 -- documented here
+and in this session's own investigation notes doc, not given its own
+numbered User Story.
+
+## v4.9.80 -- query planner statistics: `ANALYZE` now runs at least once, and periodically during long ingests (2026-08-25/26)
+
+Root-caused directly against Gal's own real logscan.log at ~11 million
+records, and confirmed live via two of his own `py-spy dump` captures:
+`search: 2000/10406254 matches in 631.615s` for his own default problem
+view (`severity:error or severity:warn or severity:unknown or
+severity:n/a`), immediately followed by `add_records: WAL checkpoint
+after large insert finished in 608.872s` -- the post-insert checkpoint
+had to wait almost that entire duration for the search's own read
+snapshot to clear before it could truncate the WAL. The same pattern
+recurred multiple times the same session (665.221s, then 815.820s, then
+a single import Gal eventually cancelled after 23,462.70s), and two live
+`py-spy dump`s taken minutes apart both caught the ingest thread stuck
+inside `checkpoint_wal_truncate_with_retry` while a search thread sat
+inside `_search`, confirming this wasn't a one-off.
+
+### Root cause
+
+Every field in that query IS already index-eligible on its own --
+`severity:error/warn/unknown` via `idx_log_records_severity`,
+`severity:n/a` via the indexed `is_reference_file` column (v4.9.73). This
+codebase had **never once called `ANALYZE`**, anywhere -- confirmed by
+grepping the whole tree -- so SQLite's query planner has always been
+choosing a plan with zero real statistics about column selectivity to go
+on. Verified directly (not assumed): `PRAGMA optimize` -- SQLite's own
+"call this periodically and it sorts out what needs analyzing" pragma --
+does NOT reliably create these statistics on a connection that's mostly
+doing inserts; an empirical check (a fresh connection, no prior SELECT
+activity) left `sqlite_stat1` empty after calling it. An explicit,
+targeted `ANALYZE log_records` does not have that gap.
+
+**Honest disclosure:** a synthetic 11-million-row benchmark shaped like
+Gal's real database, run in this sandbox, did NOT reproduce his
+600-800+ second slowdown even *before* any `ANALYZE` had run (2.801s
+before vs. 2.494s after -- only a 1.1x difference) -- `EXPLAIN QUERY
+PLAN` showed this sandbox's SQLite already choosing the cheap plan
+(`SCAN lr USING INDEX idx_log_records_ingested_at`) without any real
+statistics at all. This means the bad-query-plan theory, while plausible
+and directly supported by the "never once ANALYZE'd" fact, has NOT been
+proven as the full explanation the way every other performance fix in
+this project's history has been confirmed via a reproducing benchmark --
+the real cost on Gal's machine may include a real-disk-I/O component
+(a multi-GB database file that doesn't fit in memory the way this
+sandbox's does) that `ANALYZE` alone can't address. Shipped anyway
+because it's safe, cheap, and can only help or be neutral -- never
+presented to Gal as a proven fix for the full 600-800s number, only as a
+legitimate, low-risk improvement while the disk-I/O angle is still open.
+
+### The fix
+
+- `ensure_query_planner_stats()` (`_vendored_storage/schema.py`) --
+  one-time bootstrap: runs `ANALYZE log_records` if this database has
+  never had one. Same "must never run synchronously on the startup path"
+  precedent as `ensure_context_lines_index()`/`ensure_timestamp_index()`/
+  `ensure_reference_file_index()` (the v4.9.14 postmortem) -- called only
+  from `startup_detection_worker.py` and `dashboard_rebuild_worker.py`,
+  both already background-thread workers, never from `MainWindow.
+  __init__`'s synchronous startup connection.
+- `SearchService._add_records_locked()` (`search_service.py`) -- a
+  complementary PERIODIC refresh: re-runs `ANALYZE log_records` every
+  `_ANALYZE_REFRESH_THRESHOLD` (1,000,000) cumulative records stored on
+  one `SearchService` instance, mirroring the existing
+  `_records_since_checkpoint`/`_WAL_CHECKPOINT_THRESHOLD` pattern exactly
+  -- so a single long streaming ingest that keeps growing the table well
+  past whatever row count the one-time bootstrap first ran at doesn't
+  leave statistics stale for the ingest's entire duration.
+
+This is a read-only statistics refresh, not a schema change -- it changes
+nothing about what's stored or what a query can find, only how
+efficiently SQLite chooses to find it.
+
+### Files changed
+
+- `logscan_desktop_app/_vendored_storage/schema.py` -- new
+  `ensure_query_planner_stats()` function, added to `__all__`.
+- `logscan_desktop_app/search_service.py` -- new
+  `_ANALYZE_REFRESH_THRESHOLD` constant, `_records_since_analyze` counter
+  (initialized in `__init__`), periodic re-`ANALYZE` block in
+  `_add_records_locked()`.
+- `logscan_desktop_app/startup_detection_worker.py` -- calls
+  `ensure_query_planner_stats()` alongside the existing
+  `ensure_timestamp_index()`/`ensure_reference_file_index()` calls.
+- `logscan_desktop_app/dashboard_rebuild_worker.py` -- same addition, same
+  call site pattern.
+- `tests/test_query_planner_stats.py` -- 6 new tests (see below).
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.79 -> 4.9.80.
+- `README.md` -- this section, plus a "Test results" update.
+- `bench_analyze_fix.py` (repo root, not part of the shipped app) -- the
+  synthetic-benchmark script used for the honest disclosure above;
+  standalone, same category as `generate_synthetic_load.py`/
+  `run_load_test.py`.
+
+### Tests
+
+6 new tests in `tests/test_query_planner_stats.py`: `connect()` never
+runs `ANALYZE` on its own; `ensure_query_planner_stats()` builds stats
+when missing and is a cheap no-op once they exist; `add_records()`
+triggers `ANALYZE` once `_ANALYZE_REFRESH_THRESHOLD` is crossed and
+resets its counter so a later crossing fires again; both background
+worker call sites are confirmed wired up. Full suite passing (see "Test
+results" below).
+
+### Manual test steps (for Gal)
+
+1. On your real database, run your usual broad severity search (or any
+   search that matches most of the table) again after upgrading and
+   restarting -- the very first startup after upgrading runs the
+   one-time `ANALYZE` bootstrap in the background (Dashboard/Issues'
+   startup workers), so by the time you search, stats should already be
+   in place.
+2. Check `logscan.log` for a line like `ensure_query_planner_stats: ran
+   initial ANALYZE log_records in X.XXXs` on that first startup after
+   upgrading -- confirms the bootstrap actually ran.
+3. During a long import, watch for `add_records: periodic ANALYZE
+   log_records finished in X.XXXs` roughly every 1,000,000 records
+   stored -- confirms the periodic refresh is firing during a real long
+   ingest, not just once at startup.
+4. Re-run the exact search from your logs (`severity:error or
+   severity:warn or severity:unknown or severity:n/a`) and time it --
+   compare against the 631.615s/665.221s/815.820s numbers already on
+   record. Given the honest disclosure above, this may or may not fully
+   resolve it on its own; whatever number you get is real, useful
+   evidence either way, not a pass/fail on this fix alone.
+
+### Delivery
+
+Pushed to Gal's machine together with v4.9.79's real cancel fix, per his
+"yes please update my env" (2026-08-26).
+
+### Note on the master backlog doc
+
+Filed as a plain bug fix per this project's own convention (a real
+performance fix, not a new log format) -- documented here and in this
+session's investigation notes, not given its own numbered User Story.
+
+## v4.9.79 -- US-57 (fix): Cancel now only stops the current file -- the rest of the queue keeps going (2026-08-25)
+
+Same-day follow-up, per Gal: **"Please add a bug that canceling one
+import cancels all the imports in q"** -- backed by a real, fresh
+`logscan.log` upload showing exactly this: a Cancel click during file 1 of
+a 14-file queue produced a real, logged cancellation for that one file,
+but the other 13 queued files never got their own "Ingest starting"/
+"Ingest cancelled" log lines at all -- they simply vanished. The very
+next `ingest_paths()` call, over a minute later, showed `queue depth
+before: 0`, confirming the whole queue had been silently cleared by that
+one click.
+
+This was filed first as a tracked bug only (`claude/us-57-cancel-queue-
+bug-notes.md`), then, once Gal picked a direction (of three options laid
+out in that note), implemented the same day.
+
+### What changed
+
+**Root cause (unchanged from the original filing):** `_on_cancel_clicked()`
+called `self._queue.clear()` in all three of its cancel branches (STORE
+via background worker, STORE via the `":memory:"` synchronous test path,
+and PARSE) before cancelling the in-flight worker. This was original,
+intentional behavior from an earlier AC ("keep working" was read at the
+time as "stop and move on, not silently continue with the next file") --
+not a regression. Gal's fresh report is a genuine change of that AC, not
+evidence the old code was buggy against its own original spec.
+
+**The fix (Gal's chosen direction, Option A of the three offered):**
+Cancel now stops ONLY the file it interrupts. `_on_cancel_clicked()` no
+longer clears `self._queue` in any of its three branches -- each one
+already ends (via `_on_worker_cancelled()` or `_finish_file()`) by
+calling `self._start_next()` regardless of whether anything was
+cancelled, so simply not clearing the queue first is enough to make that
+call pick up the next file automatically instead of finding an empty
+queue.
+
+The two "Cancelled..." status messages (parse-phase and store-phase) now
+also append `" Any other queued files will continue processing."`
+whenever the queue is still non-empty at cancel time -- so the fact that
+another file starts right after this one finishes cancelling is never a
+silent surprise, matching this file's existing convention of disclosing
+what happens to the rest of a queue (see `_on_store_error()`'s/
+`_on_worker_error()`'s own "Any other queued files will still be
+processed" messages, which already did this for the error case).
+
+### Files changed
+
+- `logscan_desktop_app/views/add_logs_view.py` -- `_on_cancel_clicked()`'s
+  three branches no longer call `self._queue.clear()`; `_on_worker_
+  cancelled()` and `_finish_file()`'s cancelled-message branch each gained
+  a conditional "continuing" note; module docstring updated to describe
+  and date this reversal of the original queue-clearing behavior.
+- `tests/test_add_logs.py` -- `test_cancel_button_stops_an_in_flight_
+  ingest_and_adds_no_records` rewritten to assert the queue keeps going
+  (previously asserted it was dropped); two new tests added:
+  `test_cancel_message_mentions_continuing_files_when_queue_is_non_empty`
+  (deterministic check of the exact message text) and `test_cancel_with_
+  nothing_else_queued_does_not_mention_continuing_files` (the note must
+  not appear when there's nothing left to continue).
+- `logscan_desktop_app/__init__.py` -- version bumped 4.9.78 -> 4.9.79.
+- `README.md` -- this section, plus a "Test results" update.
+
+### Tests
+
+816/816 passing (up from 814): the rewritten cancel test plus 2 new ones.
+Command:
+```
+QT_QPA_PLATFORM=offscreen python -m pytest tests/ -q
+```
+
+### Manual test steps (for Gal)
+
+1. Queue up several files at once (drag/drop or Browse-select multiple),
+   large enough that the first one is still parsing/storing when you
+   click Cancel.
+2. Click Cancel while the first file is in flight. Confirm:
+   - The status message says the first file was cancelled, and (since
+     others are still queued) ends with "Any other queued files will
+     continue processing."
+   - The remaining files start automatically, one after another, exactly
+     as if Cancel had never been clicked -- check the "Recently Added"
+     list fills in for each of them.
+3. Repeat with only ONE file queued (nothing behind it) and confirm the
+   "Any other queued files..." sentence does NOT appear this time.
+4. Check `logscan.log` (or the in-app Logs folder) after a multi-file
+   cancel: the cancelled file still gets its own "Cancelled ingesting..."/
+   "Ingest cancelled during parsing" log line, and every file that
+   continues afterward gets its own normal "Ingest starting"/"Import
+   finished" lines too -- nothing should vanish from the log the way the
+   original bug report showed.
+
+### Delivery
+
+Initially delivered via zip only (`LogScan_v4.9.79.zip`), **not pushed to
+Gal's machine** at the time, per his explicit "don't update my env yet"
+for that round. **Update, 2026-08-26:** subsequently pushed to Gal's
+machine together with v4.9.80 (below), per his "yes please update my
+env" -- this line originally said "NOT pushed," corrected here now that
+it actually has been, rather than left stale.
+
+### Note on the master backlog doc
+
+**Folded in, 2026-08-25.** `claude/backlog-user-stories-v1.md` now
+carries this resolution -- see that doc's own "2026-08-25 addition: US-57
+resolved" section.
+
+## v4.9.78 -- US-53 (new): Alert Center -- visible alert IDs on every row + a live status/rule-name filter (2026-08-25)
+
+Same-day follow-up, per Gal: after wrapping up US-56's three same-day
+confirmations, Gal asked **"what is US 53?"**, then, once told, replied
+**"yes - please do it now thanks!"**. US-53's two acceptance criteria:
+(1) show each alert's real ID on every row, in both the Active Alerts
+list and the History list; (2) add a search/filter field so Gal/Dev/CS
+can narrow the list down by status (Triggered/Acknowledged/Resolved) or
+by rule/title name, instead of scrolling and reading every row by eye.
+
+### 1. Visible alert ID on every row
+
+Every row in both `alerts_list` (Active) and `history_list` (History) now
+carries a small, muted `"#<id>"` label -- the exact same `alert.id` the
+Acknowledge/Resolve buttons' own `objectName`s and `_run_alert_action()`
+already key off of, so it was always a real, stable, already-in-use
+identifier; it just wasn't shown anywhere on screen. This closes a real
+gap: without a citable id, referring to "that alert" when talking to
+Dev/CS meant describing a row in prose ("the New error type one about
+node-7 from this morning") instead of a precise, stable number.
+
+### 2. Live filter box: status, rule/title, description, or ID
+
+A new `QLineEdit` (`self.filter_box`, placeholder "Filter by status,
+rule/title, or alert ID…") sits between the action-status banner and the
+Active/History tabs. It mirrors the exact same live-filter convention
+`explorer_view.py`'s `SourcePickerDialog.search_box` already established
+in this codebase: `textChanged` fires a case-insensitive substring match
+over an already-in-memory list, with **no new database read** on every
+keystroke.
+
+Design details worth calling out:
+
+- **The match itself** (`_alert_matches_filter()`) checks `status`,
+  `title`, `description`, and the id (`"12"` matches alert `#12`, so
+  Gal doesn't need to type the leading `#`) -- any one substring hit
+  matches the whole alert.
+- **The header count never lies.** `Alert Center (N)` and the
+  `countChanged` signal (which drives the left-nav badge) always report
+  the real, unfiltered total, exactly as before this feature -- typing a
+  filter that matches nothing shows an empty list with the header still
+  correctly reading the true count, never `(0)`. Same "never lie about
+  the true total" rule this view already applied to the
+  `_MAX_RENDERED_ACTIVE_ALERTS` render-cap truncation (v4.9.66/US-51).
+- **Composes correctly with the existing 200-row render cap.** The
+  filter is applied FIRST, then the existing cap/truncation-note logic
+  runs on the filtered set -- so "Showing the 200 most recently
+  triggered of N active alerts" always describes what's actually being
+  narrowed by the filter, not a stale pre-filter grand total (which
+  would misleadingly read "of 5000" while only 3 rows actually match).
+- **Placeholder mode (nothing ingested yet):** `sample_data.
+  PlaceholderAlert` (the fixed two-item US-13 sample) has no real `id`
+  field at all, so the filter box is deliberately disabled (with an
+  explanatory tooltip) rather than silently doing nothing or crashing,
+  until real alert data is rendered -- it re-enables itself the instant
+  `_render_lists()` runs with real data.
+- **No extra DB work.** `_render_lists()` now caches the full,
+  unfiltered `active`/`history` lists it's given
+  (`self._all_active`/`self._all_history`); `_apply_filter()` (the
+  `textChanged` handler) just re-invokes `_render_lists()` with those
+  same cached lists -- every keystroke is a pure in-memory re-render, not
+  a new `evaluate()`/DB read.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_alerts_view.py -v` -- confirm all 40
+   tests pass (the 26 pre-existing ones, unmodified, plus 14 new US-53
+   tests: visible id labels on both Active and History rows, filter-box
+   existence/placeholder text, disabled-in-placeholder-mode /
+   re-enabled-on-real-data, filtering by status / rule-title / bare
+   numeric id substring / case-insensitivity, filtering the History tab,
+   filtering to zero results while the header count stays true, clearing
+   the filter restores the full list, and the filter composing correctly
+   with the pre-existing render-cap truncation note).
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen`
+   set) -- confirm all 814 tests pass, no regressions (up from 800).
+3. Manually: open Alert Center with at least one active and one resolved
+   alert. Confirm every row, in both the Active and History tabs, shows
+   a small `#<number>` next to its severity badge.
+4. Manually: type part of a status word (e.g. `ack` or `resolved`) into
+   the new filter box at the top of Alert Center -- confirm only
+   matching rows remain visible in whichever tab you're on, and the
+   "Alert Center (N)" header count in the title/nav badge does NOT
+   change just because the filter hid some rows.
+5. Manually: type an alert's own id number (read it off one of the
+   `#<id>` labels from step 3) into the filter box -- confirm that exact
+   alert's row is the one shown.
+6. Manually: type text that matches nothing -- confirm both lists go
+   empty (no crash, no stale rows left behind) and the header count is
+   still the real total.
+7. Manually: clear the filter box back to empty -- confirm the full,
+   unfiltered list of alerts reappears.
+8. Manually: with no logs imported yet (placeholder Alert Center), open
+   the view and confirm the filter box is visibly disabled (grayed out)
+   rather than silently accepting typed text that does nothing.
+
+## v4.9.77 -- US-56: Snort/Suricata IDS "fast alert" log format support (2026-08-25)
+
+Gal uploaded a real file, `maccdc2012_fast_alert.7z` (the public MACCDC
+2012 Collegiate Cyber Defense Competition IDS alert dataset), with a Log
+Explorer screenshot showing UNKNOWN-severity rows carrying real
+ATTACK-RESPONSES-style Snort message text, and asked: **"Please open US
+to add support to this kind of logs lines"** -- confirmed via follow-up
+("the new US is about pcap logs files and messages") that this is about
+the Snort/IDS alert content itself, not a request to parse real binary
+pcap capture files. Opened as US-56 (see the backlog doc's own
+2026-08-25 entry) and implemented the same session.
+
+**Real evidence, extracted and verified from the complete uploaded
+archive (py7zr), not a screenshot guess.** 17 member files (misleadingly
+named `alert.fast.maccdc2012_0000N.pcap` -- every member is plain text,
+not binary pcap data, confirmed by reading the actual bytes), one
+genuinely empty. 2,750,422 total real lines, matched 2,750,422/2,750,422
+(100%) by this format's new regex, verified with a standalone Python
+match-rate check against the complete extracted content before any code
+was written -- 0 unrecognized, same "verified against the complete file,
+never a guess" bar as every other format in this project. Uniform,
+single-line shape, no continuation lines observed anywhere:
+
+```
+03/16-07:30:00.000000  [**] [1:2009358:5] ET SCAN Nmap Scripting Engine User-Agent Detected (Nmap Scripting Engine) [**] [Classification: Web Application Attack] [Priority: 1] {TCP} 192.168.202.79:50465 -> 192.168.229.251:80
+```
+
+**Fix:** one new `snort_fast_alert` pattern in `_vendored_parsers.py`,
+capturing the alert's real free-text message directly (no message
+rebuild needed, unlike Zeek/Squid/NCSA's structured-columns formats --
+Snort's own message field is already human-readable). Severity comes
+from Snort's own real `Priority` field -- a small, closed, 3-value enum
+confirmed across the complete file (1: 1,603,621 lines / 2: 526,617
+lines / 3: 620,184 lines), the same "safely inferable from the format
+alone" reasoning already used for pfSense's `action` field, Cisco's
+severity digit, and Palo Alto's `Severity`/`Action` fields. Standard,
+documented Snort/Suricata convention (lower Priority number = more
+severe alert): Priority 1 -> ERROR, Priority 2 -> WARN, Priority 3 ->
+INFO -- every line in this format is already a triggered IDS alert (a
+fast-alert line only exists because a rule fired), so even Priority 3
+resolves to a real severity rather than staying UNKNOWN, unlike formats
+whose enum has a genuine "nothing happened" value.
+
+**Real, previously-uncaptured evidence found while re-verifying this
+session's numbers:** the protocol distribution now shows a distinct
+`{IPV6-ICMP}` tag (2,282 real lines) separate from plain `{ICMP}`
+(771,783 lines) -- not folded together. Full corrected distribution: TCP
+1,890,702 / ICMP 771,783 / UDP 85,654 / IPV6-ICMP 2,282 / IGMP 1 (sums
+to the real 2,750,422 total). `{PROTO}`, `SRC[:PORT] -> DST[:PORT]`
+endpoints are captured as one raw `endpoints` group rather than split
+into structured fields -- deliberately, since some real UDP lines carry
+IPv6 link-local addresses with embedded colons on both sides
+(`fe80::4c3a:e571:4cfc:b70c:55060 -> ff02::c:1900`), which would make a
+naive "split on the last colon for the port" rule wrong for those
+lines; splitting endpoints into real src/dst/port fields is left as a
+possible future refinement.
+
+**Timestamp, same year-less gap already handled for pfSense/Cisco IOS:**
+`MM/DD-HH:MM:SS.ffffff` carries no year at all. Rather than fabricate
+one, this format's timestamp text simply doesn't match any existing
+`_TIMESTAMP_FORMATS` entry (confirmed, not assumed) and falls through to
+the existing `timestamp_fallback` mechanism (ingestion time + the
+"Inferred timestamp" tag) -- an existing, working mechanism, nothing new
+built here.
+
+Verified end-to-end through the real ingestion pipeline (not just the
+regex): ran a real 6,708-line member file (`_00003.pcap`) through
+`ingest_file()` directly -- 0 unrecognized, every record resolved to a
+real severity (1,923 ERROR / 1,971 WARN / 2,814 INFO), all 6,708
+correctly tagged `timestamp_fallback`. 11 new tests in
+`tests/test_snort_fast_alert_log_format.py`, using real excerpted lines
+from the uploaded archive verbatim (including the IPV6-ICMP/IGMP
+protocol tags and the IPv6-link-local-endpoints edge case), plus one
+defensive test for an out-of-range Priority value (not observed in the
+real file, correctly stays honestly UNKNOWN).
+
+795 tests total, up from 784 in v4.9.76. Full suite verified clean.
+Version bumped to 4.9.77.
+
+**Same-day follow-up, per Gal ("keep on with US 56", then all three of
+the offered follow-ups): three further real-evidence confirmations, all
+now complete.**
+
+**1. Full 2,750,422-line real archive through the complete production
+pipeline** (not a 6,708-line sample) -- every one of the 17 extracted
+members run through `ingest_file()`. Result: 0 unrecognized across the
+whole file; `severity_counts` = `{'ERROR': 1603621, 'WARN': 526617,
+'INFO': 620184}`, an **exact** match to the real Priority-field
+distribution already cited above (1,603,621 / 526,617 / 620,184) --
+this is the strongest possible confirmation the severity mapping is
+correct, since it isn't a sample check, it's every real line. 100% of
+records correctly tagged `timestamp_fallback`, 0 pipeline errors. Real
+total processing time in this sandbox: 617.2s.
+
+**2. Endpoints now split into real, disambiguated src/dst/port fields**
+(the deliberate future-refinement noted above, done this session).
+`{PROTO}` `SRC[:PORT] -> DST[:PORT]` cannot be split by the regex alone
+-- Python's `re` can't make a sub-pattern's matching depend on the
+*value* of an earlier captured group, only on whether it matched -- so
+the split runs in code (`normalizer.py`), keyed on the already-captured
+`proto`. Verified against all 2,750,422 real lines before writing the
+rule: for `TCP`/`UDP`, splitting each side on the **last** colon
+(`rpartition(":")`) always yields a purely-numeric port, 0 failures.
+For `ICMP`/`IGMP`/`IPV6-ICMP` (no port concept), the endpoint text is
+left as a whole address, never split. This resolves a genuine
+ambiguity: `fe80::4c3a:e571:4cfc:b70c:55060` is syntactically a
+complete, valid standalone IPv6 address on its own (the trailing
+`:55060` could be its own last hextet) -- only knowing the protocol
+(UDP, here) confirms it's really `...b70c` plus port `55060`. Real
+alert text confirms this reading: destination port 1900 is SSDP/UPnP's
+well-known port, matching the actual message "SCAN UPnP service
+discover attempt."
+
+Since the schema has no room for new per-format columns (the same
+constraint every other structured format in this project -- Zeek,
+NCSA, Squid -- already works within), the split result is appended to
+the Message column: `"{alert text} [{PROTO} {src}[:{port}] -> {dst}[:{port}]]"`.
+**Deliberate, disclosed behavior change** from the original delivery
+above (which left endpoints out of Message entirely). Example: `"GPL
+SNMP public access udp [UDP 192.168.202.89:58332 -> 10.20.250.49:161]"`.
+5 new tests + 1 rewritten test (`test_snort_fast_alert_log_format.py`
+now has 16 tests total), covering TCP/UDP real ports, ICMP/IGMP/IPV6-
+ICMP bare addresses (defensively asserting no fabricated `"None"` port
+ever appears), and the real IPv6-link-local last-colon-is-the-port
+case.
+
+**3. `.7z` auto-extraction path (US-32) re-verified end-to-end against
+the real archive file itself** -- called `ingest_file()` directly on
+the original uploaded `.7z` (not the pre-extracted members), exercising
+the real `archive_ingest.py` extraction path. Result: identical to the
+direct-file run -- 2,750,422 records, 0 errors, `severity_counts`
+`{'ERROR': 1603621, 'WARN': 526617, 'INFO': 620184}` (exact match, same
+as above), 16 distinct sources (the 17th member is the one genuinely
+empty file, correctly produces 0 records and no source entry). Sample
+record confirms the endpoint-splitting from item 2 also works correctly
+through the `.7z` path: `"ET POLICY Http Client Body contains
+passwd=***REDACTED*** cleartext [TCP 192.168.202.102:2658 -> 192.168.28.202:80]"`.
+Real total time (extraction + full pipeline, in this sandbox): 656.0s.
+
+**800 tests total, up from 795 earlier this same session (5 net new:
+the 6 endpoint-splitting tests minus the 1 test they replaced). Full
+suite (`pytest tests/ -q`) verified clean: 800 passed.** Version stays
+4.9.77 -- same US-56 delivery, not a new version.
+
+**US-56 is now Done, all three same-day follow-ups confirmed.** Full
+story: US-56 in the backlog doc / the `logscan-backlog` artifact
+(artifact sync currently blocked -- see note in the backlog doc).
+
+### Test steps (manual, once you're running this build)
+
+1. Confirm the version bar reads **v4.9.77 (built 2026-08-25)** after
+   restarting -- this is your check that you're actually on this build,
+   not a stale copy.
+2. Automated: run `python -m pytest tests/test_snort_fast_alert_log_format.py -v`
+   with `QT_QPA_PLATFORM=offscreen` set -- confirm all 16 tests pass.
+3. Manually, if you still have the extracted `maccdc2012_fast_alert.7z`
+   content (or re-upload the archive -- US-32's `.7z` archive support
+   now confirmed to extract and process it correctly end-to-end): re-add
+   one of the `alert.fast.maccdc2012_0000N.pcap` files, or the whole
+   `.7z`, to Log Explorer. Confirm rows now show real severities
+   (ERROR/WARN/INFO, not UNKNOWN), the real Snort alert message text
+   (e.g. "ET SCAN Nmap Scripting Engine User-Agent Detected..."), AND a
+   trailing `[PROTO src[:port] -> dst[:port]]` summary on every row (no
+   `None` ever appearing in it). The Timestamp column should show the
+   amber-italic "inferred" style, same as every other year-less format
+   in this project (pfSense, Cisco IOS) -- expected, not a bug.
+4. Run the full suite (`python -m pytest tests/ -q`) -- confirm 800/800
+   passing.
+
+## v4.9.76 -- per-record import-machinery contention fix, the multi-writer SQLite lock fix, a histogram ZeroDivisionError fix, plus a trace confirming the rest of "UI isn't responding from time to time" was the (now fixed) multi-writer contention issue, not a new bug (US-40 parts 6-7) (2026-08-25)
+
+Four things in this build: two real evidenced fixes to the ongoing
+concurrent-ingest performance issue (including the big one -- multi-writer
+SQLite lock contention), one unrelated pre-existing bug found and fixed
+along the way, and one investigation that found NO new bug -- all
+prompted by Gal running v4.9.75 under the same 3-4-concurrent-import load
+as before, reporting "UI isn't responding from time to time" and "it
+seems that import and storing takes longest time now," and sending two
+more py-spy dumps that pinned down exactly what was left.
+
+**1. `LogStore._insert_row()` was doing a real Python `import` on every
+single record (`_vendored_storage/store.py`).** The new py-spy dump
+caught an ingest worker thread `active+gil`, stuck directly inside
+CPython's own import loader, called from this exact line:
+
+```
+feature_import (loader.py:63)
+_insert_row (logscan_desktop_app/_vendored_storage/store.py:144)
+insert_many (logscan_desktop_app/_vendored_storage/store.py:250)
+add_records (logscan_desktop_app/search_service.py:446)
+```
+
+Line 144 was `import time` -- sitting inside `_insert_row()`'s function
+body instead of at the top of the file, the only local import anywhere
+in `store.py`. `insert_many()` calls `_insert_row()` once per record with
+no batching (see v4.9.12's fix for why the *commit* is batched -- the
+per-record *import* was a separate, previously-undiscovered thing), so a
+20,000-record chunk paid for 20,000 real passes through Python's import
+machinery instead of one. Even though `time` is already cached in
+`sys.modules` after the first call, CPython still acquires that module's
+import lock on every call -- and with 2-4 ingest worker threads all doing
+this simultaneously, they contend on that same lock thousands of times
+per chunk. The same dump showed exactly that: one thread `active+gil`
+inside the import call, other threads sitting `idle` inside their own
+concurrent `_insert_row()` calls, waiting their turn.
+
+Fix: moved `import time` to a normal top-of-file import in `store.py`,
+same as every other import in that module. Zero behavior change --
+`stored_at` still defaults to a real `time.time()` value per record when
+the caller doesn't supply one (covered by a new automated test) -- just
+one fewer contended import-machinery call in the hottest loop in the
+whole ingestion path.
+
+**2. Traced whether `context_lines()` (Issues row-click detail panel)
+and the Dashboard rebuild run synchronously on the UI thread -- they
+don't, and this was already fixed years earlier in this project's own
+timeline (v4.9.12-14 for `context_lines()`, v4.9.21 for the Dashboard).**
+Both route through dedicated background `QThread` workers
+(`ContextLinesWorker`, `DashboardRebuildWorker`), using the same
+nested-`QEventLoop`-blocking-wait pattern as every other worker call site
+in this app (`explorer_view.py`'s `_run_search_uninstrumented()`,
+`alerts_view.py`'s `_fetch_live_evaluation()`) -- the calling method
+blocks until the background thread's signal fires, but Qt keeps pumping
+paint/input events throughout, which is why overall navigation
+(`Navigated: X -> Y`) stayed instant in every logscan.log excerpt Gal
+sent throughout this whole investigation, even during the worst
+contention.
+
+What that nested-wait pattern does NOT protect against: when the
+underlying SQLite database is genuinely busy (a concurrent large import
+holding or contending for the write lock -- the still-open, NOT fixed in
+this build, multi-writer contention issue flagged back in the v4.9.75
+notes), the background query itself just takes longer, and the specific
+view/action the user is looking at visibly hangs for exactly that long --
+`Dashboard: rebuilt in 5.415s`, `context_lines: 16 records in 2.141s`,
+`_run_search: full filter->search->render cycle took 4.995s`, `evaluate()
+in 62.959s`, all from Gal's own v4.9.75 log. Multiplied across whichever
+of the four views he happens to be interacting with at that moment, this
+is the most likely explanation for "UI isn't responding from time to
+time": not a full app freeze (Windows never marked the window "Not
+Responding" in any of these excerpts, and navigation itself never
+stalled), but real, repeated, multi-second-to-tens-of-seconds delays on
+specific actions, directly caused by the same unfixed multi-writer SQLite
+contention as before -- now more noticeable because v4.9.75's GIL and
+stack-pileup fixes removed two things that were previously adding to
+(and partially masking the shape of) the same symptom.
+
+No code change came out of this half of the investigation on its own --
+the existing background-worker architecture is already correct. What it
+established is that the remaining "slow/unresponsive" symptom traced
+directly to the multi-writer contention item below, which this same
+build now fixes.
+
+**3. Multi-writer SQLite lock contention -- the real remaining
+bottleneck, now fixed (`search_service.py`).** After fix #1 above removed
+the per-record import stall, Gal's next py-spy dump (still 3-4 concurrent
+imports) showed something different and more fundamental: **three**
+separate `IngestWorker` thread stacks alive at once, all rooted at the
+exact same place --
+
+```
+run (ingest_worker.py:136)
+...
+_insert_row (logscan_desktop_app/_vendored_storage/store.py:182)
+```
+
+-- one thread `active`, actually executing; the other two `idle`, just
+sitting there waiting their turn. That's not import-lock contention
+anymore (fix #1 already removed the only per-record import in this path)
+-- it's threads piling up on SQLite itself. This app's architecture lets
+each concurrently-streaming import (`IngestWorker._run_streaming()`) open
+its own `SearchService`/`LogStore` connection and call `add_records()`
+independently. SQLite's WAL mode allows exactly **one writer at a time**,
+globally, no matter how many separate connections want to write --
+multiple concurrent `add_records()` calls never actually run in
+parallel, they just collide at the SQLite level, burning real wall-clock
+time retrying against `SQLITE_BUSY` and colliding WAL checkpoints. This
+is the direct cause of every `WAL checkpoint busy on attempt N/10 ...
+still busy after 10 attempts (5.0s total)` line Gal has been seeing in
+logscan.log throughout this whole investigation, and almost certainly
+the direct cause of "it seems that import and storing takes longest time
+now" -- with the import-lock stall gone, the SQLite collision is now the
+single dominant cost, no longer partly masked by the other bug.
+
+Fix: a single process-wide `threading.Lock()`
+(`search_service._ADD_RECORDS_WRITE_LOCK`), held for the full duration of
+`add_records()`'s real write (the `insert_many()` call plus the
+post-insert WAL checkpoint), so at most one thread is ever inside the
+actual write path at once -- decided cleanly in Python before any thread
+reaches SQLite, instead of letting several threads reach the SQLite-level
+lock simultaneously and fight over it. `add_records()` itself is
+unchanged in behavior (same inputs, same return value, same dedup) --
+it's now a thin wrapper that takes the lock and calls the original body,
+renamed `_add_records_locked()`, unchanged. Concurrent imports still run
+their file-reading and parsing fully in parallel (that part was never the
+problem); only the actual database write is now serialized, which is
+exactly the part SQLite was only ever going to do one at a time anyway --
+so this isn't a slowdown, it's removing wasted retry/collision time.
+Proven with a genuine two-real-thread test (not a simulation) -- see
+"Test steps" below.
+
+One open question this investigation could not fully pin down: exactly
+*why* three separate `IngestWorker`s end up alive and writing at the same
+moment, given that `add_logs_view.py` appears designed to run only one
+worker at a time (`_current_worker`). The lock-based fix above is
+correct and effective regardless of that mechanism -- it protects the
+database no matter how many worker threads exist -- but the underlying
+"why three at once" question is noted here honestly as a real gap, not
+swept under the rug, in case it's worth its own look later.
+
+**4. Unrelated pre-existing bug found and fixed along the way:
+`compute_histogram()` could raise `ZeroDivisionError` for a very small,
+real timestamp span (`search_service.py`).** Found while running this
+build's full test suite for a clean pass count, not from anything Gal
+reported. `compute_histogram()` already guarded against a exactly-zero or
+negative span (widens the window to 1 second), but not against a
+positive span so small that dividing it by the bucket count (40 by
+default) rounds *down* to exactly zero via `timedelta`'s
+microsecond-level rounding -- confirmed by direct reproduction: 3 real
+log records landing only 6-18 microseconds apart divided by 40 buckets
+produced a zero-width bucket, and the very next line
+(`int((ts - window_start) / bucket_width)`) divides by that zero. Fix:
+the same widen-to-1-second treatment now also applies whenever the
+computed `bucket_width` comes out to zero or less, not just when the
+input `span` does.
+
+### Test steps (manual, once you're running this build)
+
+1. Confirm the version bar reads **v4.9.76 (built 2026-08-25)** after
+   restarting -- this is your check that you're actually on this build,
+   not a stale copy (see this file's `__init__.py` docstring for why that
+   check exists).
+2. Import-fix (#1) and histogram-fix (#4): no user-visible behavior
+   change to check directly -- correctness is covered by automated tests
+   (see below).
+3. **The big one to actually feel -- multi-writer fix (#3):** queue 3-4
+   large concurrent imports, same as every prior contention report.
+   Watch logscan.log while they run: the repeated `WAL checkpoint busy on
+   attempt N/10` lines from every prior build's logs should now be rare
+   to absent, and total time for all concurrent imports to finish should
+   be noticeably better than v4.9.75 on the same file set -- each
+   individual import's DB write now happens without fighting the others
+   for the SQLite lock.
+4. Manually: with several large imports running concurrently, click
+   around Issues (row clicks -> detail panel), Overview Dashboard, and
+   Log Explorer. These should now feel responsive even during concurrent
+   imports; if something still feels slow, check logscan.log for the
+   matching timing line (`context_lines:`, `Dashboard: rebuilt in`,
+   `_run_search:`) -- a real number there tells you what it's waiting on,
+   and a stall with NO matching log line would be a new, different bug
+   worth reporting immediately.
+5. Automated: run the full test suite (`python -m pytest tests/ -q` with
+   `QT_QPA_PLATFORM=offscreen` set) -- see "Test results" below for the
+   v4.9.76 pass count. The two new test files most relevant to this
+   build's fixes are `tests/test_store_no_per_row_import.py` (fix #1) and
+   `tests/test_add_records_write_serialization.py` (fix #3, including the
+   genuine two-real-thread concurrency proof).
+
+## v4.9.75 -- Timestamp-parsing GIL fix + two stack-pileup fixes (US-40 part 6, real py-spy dump under concurrent imports) (2026-08-25)
+
+Two real, live-profiled fixes, both found from the SAME py-spy dump
+Gal captured at my request while three imports of different files were
+running concurrently -- see `claude/` project notes for the full
+live-monitoring session this came out of.
+
+**1. Timestamp parsing: a real `getlocale()` CPU/GIL tax on every
+non-epoch `strptime()` call (`normalizer.py`).** The 2026-08-24 epoch
+fast path (v4.9.68... this project's ongoing US-40 series) only helps
+Zeek/HPC's epoch-shaped timestamps. The dump caught a DIFFERENT
+concurrent import's ingest thread "(active+gil)" one frame lower this
+time:
+
+```
+getlocale (locale.py:594)
+_getlang (_strptime.py:31)
+_strptime (_strptime.py:529)
+_strptime_datetime_datetime (_strptime.py:815)
+_parse_timestamp (normalizer.py:201)
+```
+
+-- inside the NAMED-format strptime loop, for a shape that was never
+epoch-like. `datetime.strptime()` pays a real `locale.getlocale()` tax
+on every call, win or lose, so a file whose real timestamp shape sits
+late in `_TIMESTAMP_FORMATS` (or just isn't the first one tried) paid
+that tax repeatedly, once per failed attempt, for every single line.
+
+Fix: a per-thread (`threading.local()`, deliberately NOT a shared
+global -- this app runs multiple ingest workers concurrently, confirmed
+live, and a shared cache would thrash between their different formats)
+"last winning format index" cache. Within one ingest worker thread,
+essentially every line comes from the same file and therefore the same
+shape, so after the first line pays the full 11-format scan, every
+later line on that thread gets exactly one `strptime()` call instead of
+up to eleven. Benchmarked (200,000 calls, a late-in-list real shape):
+29.142s cold (every call rescanning from format 0) vs. 1.650s warm --
+a 17.7x reduction. Correctness is unaffected: trying a format first
+can't change which one wins (a format either matches a string or it
+doesn't, independent of trial order), verified empirically that none of
+the 11 named formats' real-world example timestamps are matched by any
+other format in the list, so there is no ambiguity for reordering to
+expose. On any cache miss the code falls through to the exact same
+ordered full list as before -- correctness never depends on the cache
+being right, only speed does.
+
+**2. Two genuine stack-depth pileups, both from tail RECURSION instead
+of iteration (`explorer_view.py`'s `_run_search`, `alerts_view.py`'s
+`_rebuild`).** The same dump caught MainThread itself, not idle, sitting
+ten-plus frames deep:
+
+```
+_run_search (explorer_view.py:1026)   <- x5, each nested inside the last
+_run_search (explorer_view.py:1026)
+_run_search (explorer_view.py:1026)
+_run_search (explorer_view.py:1026)
+_run_search (explorer_view.py:1026)
+_run_search (explorer_view.py:1017)
+_run_search_uninstrumented (explorer_view.py:1153)
+_on_worker_finished (add_logs_view.py:462)   <- an unrelated import finished mid-wait
+_finish_file (add_logs_view.py:676)
+add_result (ingested_store.py:77)             <- fires resultsChanged
+_rebuild (alerts_view.py:373)                 <- AlertsView reacting, reentrant
+_fetch_live_evaluation (alerts_view.py:420)   <- MainThread stuck HERE
+```
+
+Both `_run_search`'s "rerun once the in-flight search finishes" logic
+and `_rebuild`'s "drain a queued rebuild once the in-flight evaluate
+finishes" logic were correct in WHAT they did (the `_search_in_flight`/
+`_evaluating`/`_action_in_progress` guards that prevent a SECOND
+concurrent worker from ever starting are untouched by this fix and
+still exactly as correct as before) but ended each rerun with a genuine
+recursive call to themselves. Python doesn't tail-call-optimize, so
+each recursive call kept its caller's stack frame -- and that frame's
+own nested `QEventLoop.exec()` wait -- alive underneath the new one. A
+burst of filter changes / `resultsChanged` emissions landing
+back-to-back (exactly what a multi-file import queue produces) stacked
+multiple of these on top of each other; the real dump caught SIX
+`_run_search` frames, with an unrelated ingest-finished signal landing
+inside one of the innermost loops and cascading into `AlertsView`'s own
+slow synchronous evaluate() wait. Because none of the outer frames could
+return until the innermost, completely unrelated wait did, one logged
+instance of this: `AlertsEvaluateWorker: computed evaluate() in
+152.084s` immediately followed by `_run_search: full filter->search
+->render cycle took 252.014s` for what should have been a sub-second
+search.
+
+Fix: converted both trailing recursive calls into `while True: ...
+continue` loops -- byte-for-byte the same guard checks, the same early
+returns, the same per-pass behavior as before, just reusing one stack
+frame instead of stacking a new one on every rerun/rebuild. This bounds
+each method's OWN contribution to the pileup at one frame regardless of
+how many reruns queue up back-to-back. It does NOT, on its own, fix the
+deeper cross-view question of whether `AlertsView._rebuild()` should
+ever run synchronously while reentered from inside another view's own
+nested loop -- that's a bigger architectural question about this
+already-tested, load-bearing nested-QEventLoop pattern, left alone here
+rather than risked in the same change as two contained, mechanically
+verifiable stack-depth fixes.
+
+### Test steps (manual, once you're running this build)
+
+1. Timestamp fix: run a large import of a NON-Zeek/HPC file (a syslog-
+   style file works well) alongside another concurrent import, same as
+   before -- there is no user-visible behavior change to check here
+   beyond overall responsiveness; correctness is covered by the new
+   automated tests (see below).
+2. Stack-pileup fix: reproduce the original conditions if you can --
+   queue 2-3 large imports at once, keep using Log Explorer (typing in
+   the search box, changing filters) while they run. If a search or
+   Alert Center rebuild still gets slow, it should now correspond to
+   real background work actually happening (checkable against
+   logscan.log's own timing lines), not a stack of stale nested waits.
+3. Manually: general regression pass -- Log Explorer search, Alert
+   Center Acknowledge/Resolve (still fixed from v4.9.74), Issues row
+   clicks -- confirm nothing new broke.
+
+## v4.9.74 -- Alert Center Acknowledge/Resolve crash fix (real crash from Gal's live logscan.log) (2026-08-25)
+
+Real, 100%-reproducible crash from Gal's own `logscan.log`, caught live
+while he was working through the Alert Center on a ~23M-row database:
+clicking either **Acknowledge** or **Resolve** on any per-row alert
+button threw an uncaught exception before the actual action ever ran, so
+neither button worked at all:
+
+```
+AttributeError: 'IngestedStore' object has no attribute 'text'
+```
+
+**Root cause.** `_on_acknowledge_clicked`/`_on_resolve_clicked` used
+`self.sender()` to recover the `QPushButton` that was clicked, then
+passed it into `_run_alert_action`, whose very first step is
+`original_text = button.text()` (remembering the button's original label
+before relabeling it "Acknowledging…"/"Resolving…" for the in-flight
+feedback added back in v4.9.41). `self.sender()` is fragile: it reports
+whichever `QObject` Qt was last dispatching a signal for at the moment
+it's called, not necessarily the object whose signal originally
+triggered the currently-running slot. This view already runs a nested
+`QEventLoop.exec()` (v4.9.20's alert-action fix) and reentrant
+`_rebuild()` passes driven by background workers' signals -- including
+`IngestedStore.resultsChanged` itself -- either of which landing at the
+wrong moment left `sender()` pointing at an unrelated `IngestedStore`
+instance instead of the button, crashing on `button.text()` before the
+real acknowledge/resolve call ever ran. Not timing-dependent in
+practice -- Gal hit it on both buttons, every time he tried, in his real
+usage (two separate real tracebacks, one per button, both landing on the
+exact same line).
+
+**Fix.** Removed the dependency on `self.sender()` entirely. Both
+buttons now bind themselves directly into their own `clicked` lambda as
+a default argument -- the exact same pattern this code already used for
+`aid=alert.id` -- so `_on_acknowledge_clicked`/`_on_resolve_clicked`
+receive the real button object straight from the signal connection, with
+no reliance on Qt's notion of "current sender" at all.
+
+**New test** (`tests/test_alerts_view.py`,
+`test_real_clicks_do_not_crash_when_sender_is_not_the_button`): forces
+the exact failure condition by monkeypatching `AlertsView.sender()` to
+return a bogus `IngestedStore` instance (reproducing Gal's real crash
+verbatim), then fires real `qtbot.mouseClick()`s on both the Acknowledge
+and Resolve buttons and confirms the alert's status actually changes
+instead of crashing.
+
+### Test steps (manual, once you're running this build)
+
+1. Open Alert Center with at least one Triggered alert visible.
+2. Click **Acknowledge** on a Triggered alert -- confirm it moves to
+   Acknowledged with no crash, and no traceback appears in `logscan.log`.
+3. Click **Resolve** on any active alert (Triggered or Acknowledged) --
+   confirm it moves to the History tab with no crash.
+4. Repeat on a couple more alerts in the same session -- this bug
+   reproduced on literally every click Gal tried before the fix, so one
+   clean pair of clicks is enough to confirm it, but a couple more rules
+   out any residual timing sensitivity.
+
+## v4.9.73 -- Four items, all held for Gal until his live conn.log import finished ("please proceed with the fixes") (2026-08-24)
+
+Four separate items, all deliberately queued behind Gal's own "hold until
+my import finishes" instruction earlier in the same live-monitored
+session, released together once he said "please proceed with the fixes":
+
+**1. Zeek `conn.log` `conn_state` severity re-classification (US-49, third
+follow-up).** Two real, evidence-driven reversals of earlier "genuinely
+ambiguous, left UNKNOWN" decisions:
+
+- `conn_state=="OTH"` for TCP (any protocol other than icmp, which was
+  already INFO since v4.9.65) -> now `INFO`. Gal: "all of them are access
+  rules logs need to be with INFO IMO can you convince me other way?" --
+  after a real screenshot of his complete conn.log import showing every
+  UNKNOWN row as TCP+OTH, followed by two further real pasted batches
+  (600+ raw conn.log lines total) specifically hunting for a genuinely-
+  ambiguous counter-example. None was found. Previously grouped with
+  S1/S2/S3 as "Zeek missed the connection's real start, don't guess" --
+  reversed because, in Gal's real, complete dataset, every actual
+  occurrence is ordinary access-rule/firewall traffic.
+- `conn_state` in `S1`/`S2`/`S3` -> now `WARN`. Gal, citing Zeek's own
+  documented semantics directly: "all the logs with s1,s2 etc need to be
+  with severity = warning ... conn_state=S1 means the connection was
+  established, but it was not terminated cleanly through a normal
+  teardown". Structurally the same "incomplete/abnormal termination"
+  family `SH`/`SHR` and the `RSTO` group were already `WARN` for.
+
+Every `conn_state` value this format's parser can produce now maps to a
+real severity -- nothing in `zeek_conn_data_row` is left UNKNOWN anymore.
+
+**2. `severity:N/A or severity:unknown` search slowdown -- real, indexed
+fix.** This is Gal's own default Log Explorer view, and it got dramatically
+worse as his live import grew: `search: 2000/22650 matches in 4.126s` early
+in the session, `2000/29195 matches in 174.577s` and then
+`2000/29700 matches in 214.286s` later against the same growing table --
+each one also stalling the next WAL checkpoint behind it (up to 212.461s),
+since `TRUNCATE`-mode checkpoints must wait for any reader still holding a
+snapshot.
+
+Root cause: `severity:N/A` compiles to
+`EXISTS(SELECT 1 FROM json_each(lr.tags) WHERE json_each.value =
+'reference_file')` -- there is no way to index a JSON array column for
+membership. OR'd with the indexed `severity:unknown` half, SQLite's OR
+optimization can't combine one indexed and one un-indexable predicate into
+a rowid union, so the un-indexable half poisons the whole query into a
+full table scan (`SCAN lr`) regardless of how selective the indexed half
+alone would have been. The 2026-08-24 "BROAD-FILTER FIX" (COUNT/SELECT
+split, same day, see `search_service.py`) helped a different cost (the
+double-materialize-and-sort `COUNT(*) OVER()` was doing) but both halves
+of its two-query split still ran this exact same un-indexable WHERE
+clause underneath -- it couldn't fix this.
+
+Fixed with a real, indexed `is_reference_file` column on `log_records`,
+kept in sync at write time (`store.py`'s `_insert_row()` and
+`retag_source_as_reference_file()`). `connect()` now unconditionally adds
+the column (a cheap O(1) `ALTER TABLE`, safe even on the startup path
+against Gal's multi-million-row database -- SQLite never rewrites
+existing rows for a new column with a constant default); the expensive
+one-time backfill of existing rows and the index build both stay lazy,
+in schema.py's new `ensure_reference_file_index()`, called from
+background-thread workers only (`startup_detection_worker.py`,
+`dashboard_rebuild_worker.py`) -- same "never run an O(n) operation
+synchronously on the startup path" precedent v4.9.14/v4.9.17 already
+established for the context-lines/timestamp indexes. `_REFERENCE_FILE_TAG_SQL`
+(`_vendored_query/compiler.py`) is now a plain, indexed
+`lr.is_reference_file = 1` comparison, so both halves of the OR are
+index-eligible.
+
+One disclosed, self-correcting gap: there's a brief window (typically
+seconds, since it's triggered from startup-time background workers)
+between an upgraded app's first launch and the one-time backfill
+completing, during which a pre-existing reference_file-tagged row could
+be briefly under-matched by a `severity:N/A` query. Self-heals
+permanently once the backfill finishes; never affects any row stored by
+this version or later.
+
+**3. Alert Center "old ack bug", second distinct root cause found and
+fixed.** Gal: "the old nasty ack. bug came back" -- confirmed live, twice,
+even with the v4.9.71 widget-cleanup fix still correctly in place (checked
+directly against the code, not reverted). A `py-spy` dump caught the real
+mechanism: a completely different view's render cycle executing reentrant,
+nested inside `_run_alert_action()`'s own call stack, while an alert action
+was still in flight.
+
+Root cause: `_run_alert_action()`'s nested `QEventLoop` (waiting on
+`AlertActionWorker`) pumps the Qt event queue, exactly like `_rebuild()`'s
+own nested loop does -- so a `resultsChanged` emission landing during that
+wait (e.g. a concurrent import's next file finishing its store commit)
+reenters `_rebuild()` while the action is still mid-flight. Nothing
+coordinated the two: if that reentrant `_rebuild()` call finished AFTER
+`_run_alert_action()`'s own `_refresh_lists()` call, it silently
+overwrote the correct, just-acknowledged/resolved view with stale data
+fetched before the action's write landed -- a different interleaving than
+the v4.9.71 widget-cleanup bug, but the same visible symptom (a
+resize-fixable-looking stale/duplicate row).
+
+Fixed the same way `_rebuild()` already guards against re-entering
+itself: a new `self._action_in_progress` flag makes `_rebuild()` defer
+(via the existing `self._rebuild_pending` queue, not race) while an
+action is in flight, and `_run_alert_action()` drains any deferred
+rebuild in its `finally` block once it's done, so nothing is lost --
+just correctly ordered.
+
+**4. `raw_line`/`stack_trace` FTS5-exclusion tradeoff -- investigated,
+NOT implemented.** This was raised as a possible further store-speed
+lever (excluding these two columns from the FTS5 index to reduce
+per-insert indexing work). Investigated by reading how `message` and
+`stack_trace` are actually populated (`normalizer.py`):
+
+- `stack_trace` is populated from `record.continuation_text` --
+  multi-line continuation text (Java/Python-style stack traces, etc.)
+  that is COMPLETELY separate from `message` (which only ever reflects
+  the first/header line). Excluding it from FTS5 would make every
+  exception's stack frames, file paths, and class names permanently
+  unsearchable -- for a tool whose entire purpose (per this project's own
+  brief) is helping debug complex bugs, that's a direct hit to the core
+  use case, not a minor tradeoff.
+- `raw_line` is largely, but not entirely, redundant with `message` for
+  the formats checked (e.g. `zeek_conn_data_row` reformats most fields
+  into readable form, but drops the Zeek connection UID entirely --
+  `message` never includes it, only `raw_line` does).
+
+Given the store-speed problem this was originally proposed for is now
+substantially addressed by v4.9.72's automerge fix, and the
+search-speed problem is now addressed by item 2 above, the tradeoff
+isn't favorable: real, permanent search-coverage loss (especially for
+stack traces) in exchange for a store-speed benefit that hasn't been
+shown to still be needed. **Recommendation: don't implement this** unless
+future evidence shows store speed is still a real problem after the
+automerge fix. No code changed for this item.
+
+### Test steps
+
+1. `python -m pytest tests/ -v` -- 770/770 pass (762 pre-existing + 8 new
+   in `test_reference_file_index.py`, plus updated assertions in
+   `test_zeek_conn_log_format.py` and 2 new tests in `test_alerts_view.py`).
+2. Ingest a real Zeek `conn.log` containing TCP rows with `conn_state=OTH`
+   and `conn_state` in `S1`/`S2`/`S3` -- confirm they now show `INFO` and
+   `WARN` respectively in Log Explorer (previously `UNKNOWN`), and that
+   `severity:unknown` no longer matches them.
+3. On a real, large existing database (not fresh), launch the app and
+   confirm in `logscan.log` a one-time
+   `ensure_reference_file_index: backfilled is_reference_file on N
+   existing row(s) in T s` line appears once, then run
+   `severity:N/A or severity:unknown` in Log Explorer twice -- first run
+   may still be slow if it races the backfill, second run should be fast
+   (well under a second, versus the multi-second-to-multi-minute times
+   seen before this fix).
+4. Trigger an Acknowledge/Resolve click during a live, actively-importing
+   file -- confirm the Alert Center list ends up showing the correct,
+   current state with no stale/duplicate-looking rows, without needing a
+   manual window resize to "fix" it.
+5. Read `_vendored_storage/__init__.py`'s module docstring -- confirms
+   deviations 8/9/10 are now disclosed (8 and 9 were real, undisclosed
+   gaps found and backfilled into the list while doing this work; 10 is
+   this version's own `is_reference_file` column).
+
+## v4.9.72 -- Store-stage speed: FTS5 automerge tuning removes periodic multi-second spikes (2026-08-24)
+
+Gal, live, repeatedly, while his ~2.7GB Zeek `conn.log` import (millions of
+records) was in progress: "still slow storing" -- reported three times in
+a row, each accompanied by a fresh `py-spy dump` and a `logscan.log`
+excerpt, after v4.9.70's WAL-checkpoint fix had already been confirmed
+working (checkpoints in his own logs were consistently succeeding on
+attempt 1/10 in milliseconds, with no contention).
+
+**What the evidence showed.** His `logscan.log` showed per-20,000-record
+store chunks fluctuating in a noisy but broadly climbing band (roughly
+6-11s), with periodic sharp spikes well above that band -- 13.9s, 15.2s,
+14.3s -- that didn't correlate with WAL checkpoints (those stayed fast the
+whole time) or with search activity. A `py-spy dump` taken during one of
+these chunks showed the ingest thread as `(active)` -- not `(idle)`,
+meaning it was burning CPU inside SQLite's C extension, not blocked on
+disk I/O -- at the exact same `insert_many`/`_insert_row` call site every
+time.
+
+**Root cause, isolated via a controlled benchmark before touching
+production code** (same schema -- same 6 B-tree indexes, same
+`log_records_fts` FTS5 virtual table + its 3 `AFTER INSERT` triggers --
+and the identical 20,000-row chunk size used by the real streaming ingest
+path): `log_records_fts` (the full-text index behind free-text search in
+Log Explorer) writes to append-only internal segments on every insert.
+SQLite's FTS5 has a default "automerge" threshold of 4 -- once 4+
+segments accumulate, it automatically merges them, and that merge is
+real, CPU-bound work that lands entirely inside whichever single
+`insert_many()` call happens to trigger it. That's the spike.
+
+Benchmark results (1,000,000 rows, 20,000-row chunks, otherwise identical
+schema/settings):
+
+- No FTS5 at all: 0.25s -> 0.42s per chunk, smooth, no spike ever.
+- FTS5, default automerge (4): 1.4s -> 1.7s per chunk (5-7x the no-FTS5
+  baseline just from tokenization), *plus* one clear 4.47s spike -- a
+  merge event, same shape as Gal's 13-17s spikes on his slower disk.
+- FTS5, automerge raised to 16: 1.4s -> 2.2s per chunk, **zero spikes
+  above 3s** across the full 1,000,000-row run.
+- Also tried: `cache_size`/`mmap_size` bumped way up (200MB/512MB) --
+  no meaningful change either way. This confirmed the cost is CPU-bound
+  (tokenization + segment-merge work), not disk-cache-bound, so a bigger
+  cache was never going to help.
+- Also tried: automerge lowered to 1 -- measurably *worse* (near-constant
+  small merges instead of batched ones); not used.
+
+**Why automerge=16 is safe to ship.** `automerge` only controls *when*
+FTS5 tidies up its own internal segment structure -- it has no effect on
+what gets indexed or what a search can find. Every record stays exactly
+as searchable as before; this is purely an internal-housekeeping timing
+knob, unlike an alternative that was considered and explicitly NOT taken
+(excluding `raw_line`/`stack_trace` from the FTS index to cut token
+volume, which WOULD have reduced what free-text search can match on --
+a real behavior change, not shipped without Gal's explicit sign-off).
+
+**What this does and doesn't fix.** It removes the periodic multi-second
+merge spikes layered on top of the baseline store cost. It does NOT
+reduce the baseline itself -- tokenizing every row's `message`/
+`stack_trace`/`raw_line` into the full-text index is real, unavoidable
+per-insert work at this data volume; that cost is inherent to having
+real-time full-text search over a live, multi-million-row import, not a
+bug.
+
+**Fix.** `schema.connect()` now reads the current automerge value from
+SQLite's own `log_records_fts_config` shadow table first, and only issues
+`INSERT INTO log_records_fts(log_records_fts, rank) VALUES('automerge',
+16)` when it isn't already at that value -- the exact same
+avoidable-writer-lock-avoidance idiom already used for the
+`auto_vacuum`/`schema_version` checks in the same function (v4.9.12): the
+config write needs SQLite's single writer lock just like a real insert
+does, and it's a persistent, whole-database-file setting (stored on
+disk in a shadow table, not per-connection), so it only ever needs
+setting once per `.db` file. It also self-corrects: if a database is
+ever found with automerge set to something other than 16, the next
+`connect()` call sets it back.
+
+Because this is a whole-database-file setting, it takes effect for
+**existing** data too -- Gal's already-imported millions of records
+benefit from the smoother merge behavior on their next merge event, no
+rebuild needed.
+
+**Test evidence.** New `tests/test_fts_automerge_tuning.py` (4 tests):
+a fresh database ends up with automerge correctly set to 16; the config
+write is not reissued on a second `connect()` against an already-tuned
+database (mirroring `test_connect_lock_avoidance.py`'s existing pattern
+for `auto_vacuum`/`schema_version`); an existing database found with a
+*different* automerge value gets corrected back to 16 on the next
+connect; and a guard pinning that the target stays above SQLite's own
+default of 4. Also verified directly (not just via the test suite): a
+record inserted after this change is still found by an FTS5 `MATCH`
+query, confirming automerge tuning has zero effect on search
+correctness.
+
+**Full suite: 759 tests total, up from 755 in v4.9.71 (4 new).** Version
+bumped to 4.9.72 in `logscan_desktop_app/__init__.py`.
+
+**Applying this to an import in progress.** This requires restarting the
+app (the running process already has the old code loaded in memory), so
+it can't apply itself mid-import. Per Gal's own choice (given the option
+to wait for the current import to finish, or restart now): Cancel the
+current import in the Add Logs view first (this keeps every record
+already stored -- see `store.py`'s `insert_many()` docstring, "kept, not
+rolled back"), update to this build, then re-add the exact same file.
+Re-adding is safe and does NOT duplicate anything: every record's `id` is
+a deterministic hash of `file_path:byte_offset:line_number`
+(`normalizer.py`), and storage uses `INSERT OR IGNORE` keyed on that
+`id` -- so re-parsing from the start of the file will silently skip every
+line already stored and only insert what's genuinely new, picking up
+right where the cancelled run left off. The file does still get
+re-*parsed* from the beginning (parsing itself isn't skipped, only the
+now-redundant disk writes are), so there is real re-parse time to expect
+before reaching new ground -- but no data loss and no duplicate rows.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_fts_automerge_tuning.py -v` -- confirm
+   all 4 pass.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set)
+   -- confirm all 759 tests pass, no regressions.
+3. Manually, on a fresh database: launch the app, import any file, then
+   check `logscan.log` for storing activity -- confirm behavior is
+   otherwise unchanged (records store, search finds them).
+4. Manually, on your existing large database: relaunch the app on this
+   build, start (or resume) a large import, and watch `logscan.log` for
+   `add_records: stored ...` lines over an extended run -- confirm the
+   previous pattern of occasional store times far above the surrounding
+   baseline (the 13-17s-vs-7-11s spikes) no longer appears; ordinary
+   chunk-to-chunk variation is still expected, just not sharp multi-second
+   outliers tied to no other visible cause.
+5. Manually: after re-adding a file that was previously cancelled
+   partway through, confirm (a) no errors during the re-import, (b) the
+   final total record count for that source is correct (not doubled),
+   and (c) a search that matches content from BOTH the previously-stored
+   portion and the newly-completed portion returns results from both.
+
+## v4.9.71 -- Alert Center rendering fix, plus import-completion logging made more visible (2026-08-24)
+
+Two independent items shipped together.
+
+**1. Alert Center visual "duplicate" row fixed.** Gal reported "our old
+acknowledge bug returned", with a screenshot showing what looked like two
+rows for the same "Interface GigabitEthernet0/1... changed state to down"
+condition -- one Acknowledged, one still Triggered -- and said resizing
+the window made the duplicate disappear. Confirmed directly with Gal: the
+Alert Center header COUNT stayed the same (6) through the resize -- proof
+this was never a real duplicate alert in the data, since that would have
+changed the count.
+
+Root cause: plain `QListWidget.clear()` does not reliably detach the
+custom per-row widgets assigned via `setItemWidget()` from the list's
+viewport -- a real Qt/PySide behavior, verified directly rather than
+guessed: a synthetic 3-render burst (2 rows, then 3, then 1) left
+4/7/8 top-level widgets parented to the viewport using plain `clear()`
+alone (accumulating instead of resetting), and even `removeItemWidget()`
+alone (without also hiding/reparenting/scheduling deletion) still left
+4/7/8 -- `removeItemWidget()` only clears the item<->widget mapping, it
+doesn't remove the widget from the viewport's own child list.
+`AlertsView._rebuild()`'s own pending-rebuild mechanism (v4.9.37) is
+exactly what can call `_render_lists()` several times back-to-back during
+a burst of rapid live updates -- Gal's own logscan.log showed 5-6
+`AlertsEvaluateWorker` completions within about 1.5 seconds at the exact
+moment this was observed, as a freshly-imported file produced several new
+"New error type" alerts in quick succession. A stale row widget left
+behind from an earlier render in that burst, still parented to the
+viewport, would render alongside the correct current rows until
+something forced a full repaint -- exactly why a manual resize "fixed"
+it (same underlying "Qt deferred layout/paint hasn't caught up" class of
+issue as the v4.9.66 missing-buttons bug, just triggered by rapid
+rebuilds instead of one-time initial construction).
+
+Fix: a new `_clear_list_widget_with_item_widgets()` helper in
+`alerts_view.py` explicitly hides, reparents away (`setParent(None)`),
+and schedules deletion (`deleteLater()`) of each row's widget before
+removing the item -- verified this produces the correct 2/3/1 widget
+count across the same synthetic burst that showed 4/7/8 before. Used at
+all three `.clear()` call sites (`_render_lists()`'s two lists,
+`_render_placeholder()`'s active list).
+
+**2. Import-completion log lines bumped to WARNING, wording standardized.**
+Gal asked: "please add to app logs the total duration of every imported
+files with name and duration time." This information already existed --
+`ingest_worker.py` logged `"Ingest finished: <path> -- <count> records in
+<elapsed>s (<warnings> warnings)"` and `store_worker.py` logged `"Stored
+<count> records for <filename> in <elapsed>s"` -- both at INFO level,
+with different wording. The real gap was visibility: at INFO level these
+lines were easy to lose among the WARNING-level `add_records`/`search`
+timing lines Gal has been actively watching all session. Both now log at
+WARNING with matching wording ("Import finished: <path/filename> -- ...
+records in ...s"), easy to find with the same grep regardless of which
+import path a given file went through.
+
+**Test evidence.** 1 new test in `tests/test_alerts_view.py`
+(`test_rapid_successive_renders_do_not_leave_stale_row_widgets_behind`,
+reproducing the render burst directly against `_render_lists()` and
+asserting the viewport ends up with exactly the last render's widget
+count, not an accumulation). 1 new test in `tests/test_add_logs.py`
+(`test_a_completed_import_logs_filename_and_duration_at_warning_level`,
+confirming the WARNING-level line fires with the real path and duration
+text).
+
+**Full suite: 755 tests total, up from 753 in v4.9.70 (2 new).** Version
+bumped to 4.9.71 in `logscan_desktop_app/__init__.py`.
+
+### Test steps
+
+1. Run `python -m pytest tests/test_alerts_view.py tests/test_add_logs.py -v`
+   -- confirm all pass, including the 2 new tests named above.
+2. Run `python -m pytest tests/ -q` (with `QT_QPA_PLATFORM=offscreen` set)
+   -- confirm all 755 tests pass, no regressions.
+3. Manually: with a large import actively running and creating several
+   new "New error type" alerts in quick succession, open Alert Center
+   while that burst is happening -- confirm no row visually looks
+   duplicated, without needing to resize the window.
+4. Manually: import any file, then check your `logscan.log` -- confirm a
+   `WARNING` line reading `Import finished: <full path> -- <N> records in
+   <X>s` appears, easy to spot alongside the other WARNING-level timing
+   lines.
+5. Manually: import several files in one session -- confirm each one gets
+   its own `Import finished:` WARNING line with its own filename and
+   duration, so the full set is easy to review together.
+
+## Real-world confirmation, v4.9.83-85 (2026-08-26)
+
+Fresh `logscan.log` from Gal's actual running app, post-restart, with an active import (`Event_occurrence_matrix.csv`, 53MB) alongside normal Explorer/Dashboard/Alert Center use:
+
+- `search: 2000/50000 matches in 0.177s-3.506s` for the exact `severity:unknown or severity:n/a` query that used to take 1483s -- and the count is exactly `50000`, confirming `_TOTAL_MATCHES_SCAN_CAP` (v4.9.83) is active and working as designed.
+- `add_records: WAL checkpoint after large insert finished in 0.007s-0.731s` -- no multi-minute (let alone multi-hour) stalls anywhere in this excerpt.
+- `AlertsEvaluateWorker: computed evaluate() in 1.319s` -- down from the 1157-1195s (and even the "improved" 340s) seen earlier the same day.
+- `Dashboard: rebuilt in 1.755s`, `distinct_sources: ... in 0.098s-0.215s`, `top_sources: ... in 0.231s` -- all fast.
+- `AlertActionWorker: resolve(1)`/`acknowledge(4) completed (background thread)` -- alert actions working normally alongside an active import, no lock contention.
+
+**Caveat, raised by Gal immediately after this was written: "Im not so sure its clean DB with only 800k of logs lines."** A fair, important correction -- this excerpt doesn't establish how many total records were in the database at the time, and if it's sitting around ~800k rather than the ~10-11M scale that originally produced the 600-1500+ second stalls, fast numbers here are much weaker evidence than they'd be at the original scale. The one data point that still carries some weight regardless of table size: the match count landed at exactly `50000`, meaning the query genuinely had 50,000+ real matches to contend with (the cap only bites once the true count reaches it) -- so the specific broad-OR-query mechanism this whole investigation targets was genuinely exercised, just not necessarily proven at full original scale. Gal: "lets wait abit" -- holding off on treating this as closed-out until more/larger-scale evidence comes in naturally through continued use. Not re-opening anything, not walking back the fixes -- just correcting how much this specific excerpt should be allowed to prove.
+
 ## Test results
+
+**Update, v4.9.88 (2026-08-26):** All 853 tests pass, up from 845 in
+v4.9.87 below (8 new, in
+`tests/test_hadoop_yarn_container_killed_and_thread_dump_grouping.py`).
+US-60 (Hadoop/YARN container log lines) was blocked pending real
+container log files -- Gal uploaded a real, complete `Hadoop.zip` (978
+files, 183,274 records), unblocking it. Root cause turned out to be a
+continuation-grouping gap, not a missing format pattern: two real,
+fixed-shape multi-line blocks (a YARN container-kill diagnostics pair,
+and a JVM thread-dump's header lines) weren't recognized as
+continuations of their already-correctly-parsed log4j header lines.
+Fixed with 4 new `_CONTINUATION_PATTERNS` entries in `parser_layer.py` --
+no new `LOG_FORMATS`/`normalizer.py` changes needed. Verified against
+the complete real zip: unrecognized-with-a-message records dropped from
+2,377 (1.30%) to 0. See "v4.9.88" above for the full writeup. Delivered
+to Gal as a file; per his still-standing "please don't update my env,"
+NOT pushed to his device without a fresh go-ahead.
+
+**Update, v4.9.87 (2026-08-26):** All 845 tests pass, up from 836 in
+v4.9.86 below (9 new, in `tests/test_hdfs_datanode_namenode_log_format.py`;
+1 existing test updated for the new timestamp-format entry). US-61
+(HDFS.log DataNode/NameNode format support) was blocked pending a real
+sample of Gal's actual HDFS.log lines -- he pasted two large real excerpts
+(standard LogHub HDFS_v1 shape), unblocking it. New
+`hdfs_datanode_namenode_log` LOG_FORMATS entry plus one new
+`_TIMESTAMP_FORMATS` entry (`"%y%m%d %H%M%S"`) for the format's
+no-separator 2-digit-year timestamp. Verified against both of Gal's real
+pasted samples (100% matched), not against a full uploaded file -- see
+"v4.9.87" above for the full writeup, including the disclosed
+sample-only caveat. Delivered to Gal as a file; per his still-standing
+"please don't update my env," NOT pushed to his device without a fresh
+go-ahead.
+
+**Update, v4.9.86 (2026-08-26):** All 836 tests pass, up from 835 in
+v4.9.85 below (1 new, in `tests/test_alerts_view.py`). Asked directly,
+Gal confirmed the Alert Center missing-buttons bug recurring in v4.9.82
+again fixes itself with a real window resize -- meaning v4.9.81's
+already-shipped list-widget-level nudge wasn't equivalent to what
+actually works. `_render_lists()` now also nudges `self.window()` (the
+real top-level window once embedded), the most literal possible
+automation of the exact action Gal has confirmed twice. Same disclosed
+sandbox limitation as v4.9.81: verified the nudge fires correctly via a
+unit test, not that it closes the real clipping end-to-end -- that needs
+Gal's own confirmation after restarting and continued normal use. See
+"v4.9.86" above for the full writeup.
+
+**Update, v4.9.85 (2026-08-26):** All 835 tests pass, up from 832 in
+v4.9.84 below (3 new, all in `tests/test_context_lines_index_lazy_build.py`).
+The same live `py-spy dump` that confirmed v4.9.84's fix also caught a
+second, unrelated mechanism live: two threads both inside
+`ensure_context_lines_index()` at once, because each `ContextLinesWorker`
+opens its own separate connection and the existence check has no
+cross-connection coordination -- confirmed directly from Gal's own log
+(`idx_log_records_source_line` built twice back to back, 214.541s then
+214.770s, 0.2s apart). Fixed with a new per-database-file-path
+`threading.Lock` (`_context_lines_index_lock_for()`) that
+`ensure_context_lines_index()` now holds for its whole check-and-build --
+the second concurrent caller now waits behind the first (same as before)
+but, once it acquires the lock, finds the index already built and returns
+immediately instead of repeating the ~215s build. Opened and fixed same
+day as US-62. See "v4.9.85" above for the full writeup, including the
+real two-thread concurrency regression test. Full suite verified clean
+(the one pre-existing, unrelated flaky test in the suite's own two-thread
+write-serialization setup, disclosed under v4.9.83/84, did not reproduce
+this run). Delivered to Gal as `LogScan_v4.9.85.zip`; pushed to his
+device the same day, per his "update my env" go-ahead.
+
+**Update, v4.9.84 (2026-08-26):** All 832 tests pass, up from 829 in
+v4.9.83 below (3 new, all in `tests/test_search_service.py`). Right
+after v4.9.83 shipped, Gal sent a live `py-spy dump` of his real running
+app that caught the exact mechanism in progress: one thread executing
+the broad-filter row-fetch query, a second thread stuck retrying its WAL
+checkpoint at the same instant. Confirmed via `EXPLAIN QUERY PLAN`
+against a real 11M-row benchmark that neither `ORDER BY ingested_at
+DESC` nor `ORDER BY rowid DESC` avoids a blocking sort once the planner
+picks `MULTI-INDEX OR`. Fixed via `_bounded_rows()` -- `NOT INDEXED` +
+an inner `ORDER BY rowid DESC LIMIT` subquery, confirmed to produce a
+plain `SCAN log_records` with no sort, bounding cost to a fixed,
+predictable ceiling (0.03s/0.09s/0.21s in this sandbox at 50k/200k/500k
+row caps) regardless of table size. Only used once v4.9.83's count fix
+has already confirmed a query is broad; narrow searches are completely
+unaffected. Honestly disclosed trade-off (an extreme case could
+under-return) confirmed and approved by Gal before building. See
+"v4.9.84" above for the full writeup. Full suite verified clean.
+**Pushed to Gal's device on 2026-08-26** (together with v4.9.83 and
+v4.9.85), per his "please proceed with priority" go-ahead.
+
+**Update, v4.9.83 (2026-08-26):** All 829 tests pass, up from 826 in
+v4.9.82 below (3 new, all in `tests/test_search_service.py`). Gal
+confirmed the multi-hour insert stalls flagged as unresolved in v4.9.82
+below coincide with a long Log Explorer search ("only search was
+running, and imports") -- the same WAL-snapshot mechanism v4.9.80
+documented, recurring worse at bigger scale. New evidence from his own
+logscan.log (`search: 1996/78067 matches in 1483.086s`) plus a real
+11M-row benchmark's `EXPLAIN QUERY PLAN` pinned the cause precisely: a
+broad OR'd filter forces SQLite into a blocking "sort every match before
+LIMIT" plan, costing time proportional to the match count, not the page
+shown. `_TOTAL_MATCHES_SCAN_CAP` bounds the COUNT half of that cost (~200x
+faster in this sandbox for a large match); the row-fetch half is honestly
+disclosed as NOT yet fixed, pending Gal's input on the trade-off involved.
+See "v4.9.83" above for the full writeup. Full suite verified clean
+(one pre-existing flaky test unrelated to this change, see above). Not
+yet pushed to Gal's device.
+
+**Update, v4.9.82 (2026-08-26):** All 826 tests pass, up from 824 in
+v4.9.81 below (2 new, both in `tests/test_query_planner_stats.py`). This
+version fixes a real regression in v4.9.80's own ANALYZE fix, found from
+Gal's live logscan.log: an unbounded ANALYZE took 1068.7s then 337.8s on
+his real machine (29.671s in this sandbox's own 11M-row benchmark) --
+each one a new multi-minute ingest stall. Fixed with `PRAGMA
+analysis_limit=1000`, verified in this sandbox to cut the same 11M-row
+ANALYZE to 0.002s. See "v4.9.82" above for the full writeup, including a
+second, separate, still-open issue this fix does NOT address (a
+multi-hour insert stall recurring independently of ANALYZE, worse than
+the original one that started this whole investigation). Full suite
+verified clean. **Pushed to Gal's device on 2026-08-26** (this and
+v4.9.81 together, per his go-ahead).
+
+**Update, v4.9.81 (2026-08-26):** All 824 tests pass, up from 822 in
+v4.9.80 below (2 new, both in `tests/test_alerts_view.py` -- the Alert
+Center resize-nudge mitigation for the recurring missing-buttons report).
+See "v4.9.81" above for the full writeup, including the honest disclosure
+that the exact remaining Qt timing mechanism could not be confirmed in
+this sandbox, so this is shipped as an evidence-grounded mitigation
+(it automates Gal's own confirmed resize workaround) rather than a
+proven root-cause fix. Full suite verified clean. **Not yet pushed** to
+Gal's device -- awaiting his go-ahead.
+
+**Update, v4.9.80 (2026-08-25/26):** All 822 tests pass, up from 816 in
+v4.9.79 below (6 new, all in `tests/test_query_planner_stats.py` -- the
+`ANALYZE`/query-planner-statistics fix). See "v4.9.80" above for the full
+writeup, including the honest disclosure that a synthetic benchmark did
+NOT reproduce Gal's real 600-800+ second slowdown, so this fix is shipped
+as a safe, legitimate improvement rather than a proven cure. Full suite
+verified clean. Pushed to Gal's device together with v4.9.79, per his
+"yes please update my env" (2026-08-26).
+
+**Update, v4.9.79 (2026-08-25):** All 816 tests pass, up from 814 in
+v4.9.78 below (1 rewritten + 2 new, all in `tests/test_add_logs.py` --
+US-57's cancel-only-stops-the-current-file fix). See "v4.9.79" above for
+the full writeup. Full suite verified clean. **Update, 2026-08-26:**
+subsequently pushed to Gal's device together with v4.9.80, per his "yes
+please update my env" -- this paragraph originally said "NOT delivered
+this round," corrected here now that it has been.
+
+**Update, v4.9.78 (2026-08-25):** All 814 tests pass, up from 800 in the
+US-56 same-day follow-up below (14 new, all in `tests/test_alerts_view.py`
+-- US-53's visible alert-ID labels and live status/rule-name filter box
+in Alert Center). See "v4.9.78" above for the full writeup. This build
+WAS subsequently delivered to Gal's device (v4.9.76 -> v4.9.78, per his
+later "please update my env and update when ready"), alongside v4.9.77's
+Snort fix and other pending files -- see that push's own summary in
+chat; this paragraph is left as the original, point-in-time note.
+
+**Update, v4.9.77 (2026-08-25):** All 795 tests pass, up from 784 in
+v4.9.76 (11 new, all in `tests/test_snort_fast_alert_log_format.py` --
+Snort/Suricata "fast alert" IDS log format support, US-56). See
+"v4.9.77" above for the full writeup, including the real end-to-end
+pipeline verification against an actual 6,708-line extracted archive
+member. Full suite verified clean; not yet delivered to Gal's device
+per his active "don't update my env yet" instruction (delivered as a
+zip only).
+
+**Same-day follow-up (2026-08-25):** All 800 tests pass, up from 795
+(5 net new in `tests/test_snort_fast_alert_log_format.py`, now 16
+tests -- endpoint-splitting into src/dst/port fields). Plus two
+non-test confirmations run directly against real data, outside pytest:
+the complete 2,750,422-line real archive through the full production
+pipeline (0 unrecognized, severity counts an exact match to the real
+Priority distribution), and the real `.7z` archive re-verified
+end-to-end through the actual US-32 auto-extraction path (identical
+2,750,422/2,750,422 result). Full suite verified clean; still NOT
+delivered to Gal's device per his active "don't update my env yet"
+instruction (delivered as a zip only).
+
+**Update, v4.9.76 (2026-08-25):** All 784 tests pass, up from 777 in
+v4.9.75 (7 new: 3 in `tests/test_store_no_per_row_import.py` for fix #1
+-- the per-record `import time` removal --, and 4 in
+`tests/test_add_records_write_serialization.py` for fix #3 -- the
+multi-writer SQLite write-lock, including a genuine two-real-thread
+concurrency proof that the lock actually serializes two separate
+`SearchService` connections writing to the same database at once). Fix
+#4 (the `compute_histogram()` `ZeroDivisionError`) has no new dedicated
+test file -- it made an existing, previously-failing test in
+`tests/test_explorer_filters.py`
+(`test_match_count_explains_a_fully_hidden_page_instead_of_looking_like_zero_matches`)
+pass again; that test was already covering the right behavior, it just
+needed the guard fixed underneath it. See "v4.9.76" above for the full
+writeup on all four items. Full suite verified clean from a fresh zip
+extraction before delivery, same bar as every prior release.
+
+**Update, v4.9.75 (2026-08-25):** All 777 tests pass, up from 771 in
+v4.9.74 (6 new: 4 in `tests/test_parse_timestamp_format_cache.py`, 1 in
+`tests/test_explorer_filters.py`
+(`test_repeated_pending_reruns_do_not_grow_the_call_stack`), 1 in
+`tests/test_alerts_view.py`
+(`test_repeated_pending_rebuilds_do_not_grow_the_call_stack`)). See
+"v4.9.75" above for the full writeup -- a real `getlocale()`/`strptime()`
+GIL-contention fix in timestamp parsing plus two stack-depth pileup
+fixes (`explorer_view.py`'s `_run_search`, `alerts_view.py`'s
+`_rebuild`), all three found from one real py-spy dump against Gal's
+live process during a concurrent multi-file import. Full suite verified
+clean from a fresh zip extraction before delivery, same bar as every
+prior release.
+
+**Update, v4.9.74 (2026-08-25):** All 771 tests pass, up from 770 in
+v4.9.73 (1 new: `tests/test_alerts_view.py`,
+`test_real_clicks_do_not_crash_when_sender_is_not_the_button`). See
+"v4.9.74" above for the full writeup -- a real, 100%-reproducible crash
+on both Alert Center per-row buttons (Acknowledge and Resolve), caught
+live via two real tracebacks in Gal's own `logscan.log` (`self.sender()`
+returning an unrelated `IngestedStore` instance instead of the clicked
+button). Full suite verified clean from a fresh zip extraction before
+delivery, same bar as every prior release.
+
+**Update, v4.9.73 (2026-08-24):** All 770 tests pass, up from 759 in
+v4.9.72 (11 new: 8 in `tests/test_reference_file_index.py`, 2 in
+`tests/test_alerts_view.py`, plus 1 net-new test count from
+`tests/test_zeek_conn_log_format.py`'s split of the old TCP+OTH test into
+a reclassified test plus a separate S1/S2/S3 test). See "v4.9.73" above
+for the full writeup -- four items released together per Gal's "please
+proceed with the fixes": the TCP+OTH/S1-S2-S3 conn.log severity
+reclassification, a real indexed `is_reference_file` column fixing the
+`severity:N/A or severity:unknown` search slowdown (evidenced up to
+214.286s against Gal's real, growing database), a second distinct
+Alert Center reentrancy fix, and a raw_line/stack_trace investigation
+that concluded no code change was warranted. Full suite verified clean
+from a fresh zip extraction before delivery, same bar as every prior
+release.
+
+**Update, v4.9.72 (2026-08-24):** All 759 tests pass, up from 755 in
+v4.9.71 (4 new: `tests/test_fts_automerge_tuning.py`). See "v4.9.72" above
+for the full writeup -- raising FTS5's automerge threshold from SQLite's
+default (4) to 16 removes the periodic multi-second store spikes Gal kept
+reporting live ("still slow storing"), confirmed via a controlled
+benchmark isolating the cause to FTS5 segment-merge events, not the
+already-fixed WAL-checkpoint contention. Full suite verified clean from a
+fresh zip extraction before delivery, same bar as every prior release.
+
+**Update, v4.9.71 (2026-08-24):** All 755 tests pass, up from 753 in
+v4.9.70 (2 new: `tests/test_alerts_view.py`,
+`tests/test_add_logs.py`). See "v4.9.71" above for the full writeup (an
+Alert Center rendering fix plus more visible per-file import-completion
+logging). Full suite verified clean from a fresh zip extraction before
+delivery, same bar as every prior release.
+
+**Update, v4.9.70 (2026-08-24):** All 753 tests pass, up from 748 in
+v4.9.69 (5 new, `tests/test_check_wal_bloat_threading.py`) -- closes a gap
+v4.9.68 left open (4 more `SearchService` callers with the same
+opened-and-closed-every-UI-action shape), caught live via a real WAL-
+checkpoint collision in Gal's own logscan.log. See "v4.9.70" above for the
+full writeup. Full suite verified clean from a fresh zip extraction before
+delivery, same bar as every prior release.
+
+**Update, v4.9.69 (2026-08-24):** All 748 tests pass, up from 727 in
+v4.9.68 (21 new, `tests/test_parse_timestamp_epoch_fastpath.py`) -- see
+"v4.9.69" above for the full root-cause writeup (a real, live-profiled
+GIL-contention/CPU-cost fix, not just a query-plan fix this time). Full
+suite verified clean from a fresh zip extraction before delivery, same
+bar as every prior release.
+
+**Update, v4.9.68 (2026-08-24):** All 727 tests pass, up from 713 in
+v4.9.67 -- 14 new (3 in `tests/test_watcher_tell_perf.py`, 4 in
+`tests/test_check_wal_bloat_threading.py`, 2 in
+`tests/test_startup_wal_checkpoint.py`, 6 in `tests/test_search_service.py`)
+for the three "still looking slow" follow-up fixes: a dead-code per-line
+`tell()` call in file reading, WAL-checkpoint contention on ephemeral
+read-only connections, and a full-table-scan bug in Log Explorer's own
+default search. See "v4.9.68" above for the full writeup, including real
+`EXPLAIN QUERY PLAN` evidence and benchmark numbers.
+
+**Update, v4.9.67 (2026-08-24):** All 713 tests pass, up from 712 in
+v4.9.66 -- 1 new in `tests/test_search_service.py`, for the
+streaming-ingest WAL-checkpoint fix (cumulative tracking, plus
+`synchronous=NORMAL`). See "v4.9.67" above for the full writeup,
+including real load-test numbers.
+
+**Update, v4.9.66 (2026-08-24):** All 712 tests pass, up from 710 in
+v4.9.65 -- 2 new in `tests/test_alerts_view.py`, for the Alert Center
+missing-buttons fix. See "v4.9.66" above for the full writeup.
+
+**Update, v4.9.65 (2026-08-23):** All 710 tests pass, up from 707 in
+v4.9.64 -- net +3 in `tests/test_zeek_conn_log_format.py` (icmp+OTH
+severity fix, now backed by real data, plus a new RSTO test). See
+"v4.9.65" above for the full writeup.
+
+**Update, v4.9.64 (2026-08-23):** All 707 tests pass, up from 695 in
+v4.9.63 -- 12 new in `tests/test_zeek_conn_log_format.py`, for Zeek/Bro
+conn.log support. See "v4.9.64" above for the full writeup.
+
+**Update, v4.9.63 (2026-08-23):** All 695 tests pass, up from 684 in
+v4.9.62 -- 11 new (9 in `tests/test_search_service.py`, 2 in
+`tests/test_add_logs.py`) for the OneDrive-mtime-drift wasted-reparse
+fix. See "v4.9.63" above for the full writeup.
+
+**Update, v4.9.62 (2026-08-23):** All 684 tests pass, up from 683 in
+v4.9.61 -- 1 new in `tests/test_explorer_filters.py`, for the
+results/detail splitter drag-does-nothing fix. See "v4.9.62" above for
+the full writeup.
+
+**Update, v4.9.61 (2026-08-23):** All 683 tests pass, up from 682 in
+v4.9.60 -- 1 net new (2 added, 1 replaced) in `tests/test_search_service.py`
+and 1 rewritten in `tests/test_explorer_filters.py`, correcting US-55's
+"every tag checked" behavior. See "v4.9.61" above for the full writeup.
 
 **Update, v4.9.60 (2026-08-23):** All 682 tests pass, up from 679 in
 v4.9.59 -- 2 new in `tests/test_search_service.py` and 1 new in

@@ -64,6 +64,16 @@ class _SourceState:
     line_number: int = 0
     handle: Optional[TextIO] = field(default=None, repr=False)
     sig: Optional[tuple] = None  # (st_dev, st_ino) of the currently open handle, POSIX only
+    # Resume support (2026-08-29, see ingest_pipeline.py's own writeup for
+    # the full root-cause/design). Only the very FIRST successful open for
+    # this source honors these (see _open()'s own comment) -- a LATER
+    # reopen (e.g. this class's own rotation-detection logic in
+    # _check_and_read() finding a genuinely different file at the same
+    # path) always starts fresh at 0, never re-applies a stale position
+    # meant for the original file.
+    _pending_start_byte_offset: int = 0
+    _pending_start_line_number: int = 0
+    _has_applied_start_position: bool = False
 
 
 def _identity(st: os.stat_result) -> Optional[tuple]:
@@ -97,16 +107,31 @@ class FileWatcher:
     def source_count(self) -> int:
         return len(self._sources)
 
-    def add_source(self, path: str) -> str:
-        """Register a file for ingestion/tailing. Opens it immediately (at offset 0) but does not
-        read yet — call poll() (or ingest_once()) to actually read its current content."""
+    def add_source(self, path: str, start_byte_offset: int = 0, start_line_number: int = 0) -> str:
+        """Register a file for ingestion/tailing. Opens it immediately (at offset 0, unless
+        start_byte_offset says otherwise) but does not read yet — call poll() (or ingest_once())
+        to actually read its current content.
+
+        start_byte_offset/start_line_number (2026-08-29, resume support -- see
+        ingest_pipeline.py's own docstring for the full design): when start_byte_offset is
+        non-zero, the very first successful open of this source seeks to that byte position
+        before anything is read, and its line-number counter starts from start_line_number
+        instead of 0. The caller is responsible for only ever passing a non-zero value once
+        it has confirmed (via an exact, unchanged size+mtime match against a previous
+        checkpoint) that this is genuinely resuming a previous, interrupted read of the SAME
+        file content -- this class has no way to verify that itself, it just seeks where told."""
         if len(self._sources) >= MAX_SOURCES:
             raise FileWatcherError(
                 f"Cannot add source: {MAX_SOURCES} simultaneous sources already active "
                 "(US-01 confirmed limit)"
             )
         source_id = str(uuid.uuid4())
-        state = _SourceState(path=path, source_id=source_id)
+        state = _SourceState(
+            path=path,
+            source_id=source_id,
+            _pending_start_byte_offset=start_byte_offset,
+            _pending_start_line_number=start_line_number,
+        )
         try:
             self._open(state)
         except FileNotFoundError:
@@ -181,6 +206,22 @@ class FileWatcher:
         st = os.fstat(f.fileno())
         state.handle = f
         state.sig = _identity(st)
+        # Resume support (2026-08-29): apply a pending start position at
+        # most once per source, on whichever open first succeeds (the
+        # immediate one from add_source(), or a later retry from
+        # _check_and_read() if the file wasn't available yet at
+        # add_source() time -- see that method's own comment). Any
+        # SUBSEQUENT reopen of this same _SourceState (this class's own
+        # rotation handling in _check_and_read(), which discards and
+        # reopens on a genuinely different file) already has
+        # _has_applied_start_position=True by then, so it always starts
+        # fresh at 0 -- a rotated-in file is not the same content this
+        # resume position was ever meant for.
+        if not state._has_applied_start_position:
+            state._has_applied_start_position = True
+            if state._pending_start_byte_offset > 0:
+                f.seek(state._pending_start_byte_offset)
+                state.line_number = state._pending_start_line_number
 
     def _check_and_read(self, state: _SourceState, flush_partial_line: bool = False) -> int:
         count = 0
@@ -345,9 +386,34 @@ def _readlines_available(f: TextIO, flush_partial_line: bool = False) -> Iterato
 
     Fix: ingest_once() now passes flush_partial_line=True (poll()/live tailing still
     default to False, unchanged) so a trailing no-newline line is treated as complete and
-    read on a one-shot ingest, while live-tailing behavior is completely unaffected."""
+    read on a one-shot ingest, while live-tailing behavior is completely unaffected.
+
+    2026-08-24 perf fix (Gal: "still looking slow" -- a real 2.72GB conn.log ingest,
+    logscan.log showing each 20,000-record chunk's DB insert taking only ~15% of the
+    wall-clock gap between chunks; the other ~85% happens here, before add_records() is
+    ever called). Root cause: `pos = f.tell()` was called before EVERY SINGLE readline()
+    -- but `pos` is only ever used on the ONE line above (`f.seek(pos)`), which is
+    UNREACHABLE whenever flush_partial_line=True. ingest_once() (US-05, the function this
+    module's docstring says is used by every "Add Logs" import, including the one-shot
+    streaming path added in US-40) always passes flush_partial_line=True -- so for that
+    entire code path, every single tell() call was pure overhead, computed and then
+    discarded, never once actually used. Confirmed directly: `TextIOWrapper.tell()` is
+    documented to require reconstructing decoder state, not just returning a cached
+    counter, and a benchmark reading 200,000 plain lines showed the tell()-every-line
+    pattern this function used running ~8x slower than a plain readline() loop with no
+    tell() at all (0.729s vs 0.089s in-sandbox) -- and `_drain()` below calls
+    `state.handle.tell()` a SECOND time per line on top of this one (for byte_offset),
+    so real streamed ingests were paying this cost twice over. This fix only skips the
+    now-provably-dead call when flush_partial_line=True; poll()/live-tailing (which
+    still needs `pos` for the real seek-back below) is completely unchanged -- same
+    tell()-per-line behavior as before, zero behavior change, zero risk there. The
+    second, still-live tell() in `_drain()` (needed for the dedup-ID hash's byte_offset)
+    is NOT touched by this fix -- see search_service.py's/schema.py's own 2026-08-24
+    WAL-checkpoint fix for the other, separate root cause behind Gal's original ingest-
+    speed report; this is an additional, independent bottleneck in the parsing/reading
+    stage, not the database-write stage that fix addressed."""
     while True:
-        pos = f.tell()
+        pos = None if flush_partial_line else f.tell()
         line = f.readline()
         if not line:
             break  # EOF for now

@@ -24,6 +24,7 @@ docstring): pure Python, unit-testable without a QApplication/qtbot.
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
@@ -89,7 +90,69 @@ _DETECTION_SEVERITIES = ("ERROR", "FATAL")
 # test's/instance's records into an unrelated one. A real, file-backed
 # database path (production) doesn't have that ambiguity.
 _shared_detection_cache_lock = threading.Lock()
-_shared_detection_cache = {"db_path": None, "count": None, "records": [], "truncated": False}
+_shared_detection_cache = {"db_path": None, "count": None, "records": [], "truncated": False, "computed_at": None}
+
+# US-84 part 3 (2026-09-03, Gal's own real evidence -- a fresh logscan.log
+# plus a py-spy dump from a heavy, sustained batch-import session: 13
+# large files queued back to back, 600K+ records stored in ~10 minutes):
+# the exact-count-match caching above essentially never actually HIT
+# during active import. DashboardRebuildWorker/AlertsEvaluateWorker/
+# RankedIssuesWorker each construct their own throwaway DetectionService
+# per run (see the comment above), and by the time one worker's own
+# detection pass finished -- a synthetic benchmark
+# (bench_detection_cache_tolerance_fix.py) confirmed records_for_detection()
+# itself plateaus around ~5s once DETECTION_MAX_RECORDS is hit, regardless
+# of how large the table grows past that -- thousands of new rows had
+# already landed from OTHER files still importing concurrently, so the
+# row count had already moved on and the next call (a different worker,
+# or even the SAME AlertsEvaluateWorker's own `_evaluate_new_error_type()`
+# followed by `_evaluate_spike()`) missed the cache and re-paid the full
+# cost for what is, in substance, the same underlying data. Gal's own log
+# showed AlertsEvaluateWorker.evaluate() alone taking up to 52.9s in one
+# call -- worse than a single Dashboard rebuild -- for exactly this
+# reason: two back-to-back cache misses (clustered_issues() then
+# active_alerts()) within the same evaluate() cycle.
+#
+# Fix: tolerate a BOUNDED amount of staleness on cache reuse -- both a
+# max age and a max row-count drift -- instead of requiring an exact
+# count match. This is deliberately a bounded-staleness CACHING change,
+# not a change to when or how often a rebuild/evaluate() is triggered --
+# the same distinction the original shared-cache comment above already
+# draws, and the reason the EARLIER signal-debouncing attempt's stale-
+# data-and-crash regression (also referenced above) doesn't apply here:
+# every real call still runs and still returns a real, recent answer --
+# it may just be a few thousand rows and a couple of seconds behind the
+# absolute latest insert, which is already within the noise of
+# DETECTION_MAX_RECORDS' own truncation (a result that only ever covers
+# "the N most recent records" to begin with, never literally every row
+# ever ingested). Numbers chosen conservatively and disclosed here so
+# they're easy to revisit: 2,000 rows is 1% of
+# DETECTION_MAX_RECORDS=200,000, and 3.0s is comfortably under the 5-25s+
+# a single real detection pass was observed taking on Gal's own machine
+# -- so this can only ever skip a fetch that was about to reproduce a
+# result the cache already effectively has, never leave genuinely new
+# data unpicked-up for long.
+DETECTION_CACHE_MAX_AGE_SECONDS = 3.0
+DETECTION_CACHE_COUNT_TOLERANCE = 2000
+
+
+def _cache_is_fresh_enough(cached_count: Optional[int], cached_at: Optional[float], current_count: int) -> bool:
+    """True if a cached detection result (computed at `cached_count` rows,
+    at monotonic time `cached_at`) is close enough to `current_count` --
+    in both row-count drift and elapsed time -- to reuse instead of
+    paying for a fresh records_for_detection()+cluster+rank/spike-detect
+    pass. See DETECTION_CACHE_MAX_AGE_SECONDS/DETECTION_CACHE_COUNT_TOLERANCE
+    above for the bounds and the real evidence behind them. Uses
+    `time.monotonic()` (not `datetime.now()`), same reasoning as
+    ingested_store.py's own `_THROTTLE_SECONDS` mechanism -- immune to
+    wall-clock/DST adjustments, and referenced as `time.monotonic()`
+    (not aliased at import time) so tests can monkeypatch this module's
+    `time.monotonic` directly."""
+    if cached_count is None or cached_at is None:
+        return False
+    if abs(current_count - cached_count) > DETECTION_CACHE_COUNT_TOLERANCE:
+        return False
+    return (time.monotonic() - cached_at) <= DETECTION_CACHE_MAX_AGE_SECONDS
 
 
 @dataclass
@@ -156,9 +219,13 @@ class DetectionService:
     the same underlying database -- that AddLogsView writes to and
     Explorer reads from. Issues/Alert Center are read-only consumers of
     the exact same persisted records, not a separate store: nothing here
-    writes to the database or caches results across calls -- every call
-    re-reads current records, so a rebuild after a new file finishes
-    ingesting always reflects everything stored so far.
+    ever writes to the database. Reads ARE cached (see
+    `_detection_records()`/`_cache_is_fresh_enough()`), bounded to a few
+    seconds and a small row-count drift (US-84 parts 1-3) purely to avoid
+    redundantly re-paying an expensive detection pass for what is, in
+    substance, the same underlying data -- a rebuild always reflects
+    everything stored so far within that small, disclosed bound, never
+    indefinitely stale.
     """
 
     def __init__(self, search_service: SearchService) -> None:
@@ -188,23 +255,41 @@ class DetectionService:
         # an earlier signal-debouncing attempt introduced a stale-data
         # regression and a crash in testing.
         self._cache_count: Optional[int] = None
+        self._cache_computed_at: Optional[float] = None
         self._cache_records: List[DetectionRecord] = []
         self._cache_truncated: bool = False
 
     def _detection_records(self) -> Tuple[List[DetectionRecord], bool]:
         current_count = self._search_service.count()
+        # This instance's own opportunistic short-circuit stays an EXACT
+        # count match, deliberately unchanged from before US-84 part 3 --
+        # it's what every ":memory:" test in this codebase relies on
+        # (no shared-cache path exists for ":memory:" at all, see
+        # `share_cache` below, so this exact check is the ONLY thing
+        # that would otherwise make a test's second call, one record
+        # later, wrongly reuse a stale result). The bounded-staleness
+        # TOLERANCE (see DETECTION_CACHE_MAX_AGE_SECONDS/
+        # DETECTION_CACHE_COUNT_TOLERANCE's own module comment) lives
+        # entirely in the SHARED cross-thread cache check just below --
+        # which still covers the same-instance-two-calls-with-a-
+        # concurrent-insert-in-between case (e.g. AlertsEvaluateWorker's
+        # own clustered_issues() then active_alerts()) just as well:
+        # this instance's own prior fetch already wrote itself into the
+        # shared cache too, so falling through to that check on an exact-
+        # match miss still finds it, tolerantly, without this outer gate
+        # needing to know about tolerance itself.
         if current_count != self._cache_count:
             db_path = self._search_service.db_path
             share_cache = db_path != ":memory:"
             if share_cache:
                 with _shared_detection_cache_lock:
-                    if (
-                        _shared_detection_cache["db_path"] == db_path
-                        and _shared_detection_cache["count"] == current_count
+                    if _shared_detection_cache["db_path"] == db_path and _cache_is_fresh_enough(
+                        _shared_detection_cache["count"], _shared_detection_cache["computed_at"], current_count
                     ):
                         self._cache_records = _shared_detection_cache["records"]
                         self._cache_truncated = _shared_detection_cache["truncated"]
-                        self._cache_count = current_count
+                        self._cache_count = _shared_detection_cache["count"]
+                        self._cache_computed_at = _shared_detection_cache["computed_at"]
                         return self._cache_records, self._cache_truncated
             # Cache miss (this instance's own cache AND the shared
             # cross-thread cache) -- pay for the real fetch+convert.
@@ -217,10 +302,12 @@ class DetectionService:
             self._cache_records = [_to_detection_record(r) for r in rows]
             self._cache_truncated = truncated
             self._cache_count = current_count
+            self._cache_computed_at = time.monotonic()
             if share_cache:
                 with _shared_detection_cache_lock:
                     _shared_detection_cache["db_path"] = db_path
                     _shared_detection_cache["count"] = current_count
+                    _shared_detection_cache["computed_at"] = self._cache_computed_at
                     _shared_detection_cache["records"] = self._cache_records
                     _shared_detection_cache["truncated"] = self._cache_truncated
         return self._cache_records, self._cache_truncated

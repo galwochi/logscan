@@ -39,6 +39,44 @@ def _ingest(win, qtbot, tmp_path, name="sample.log", content=_SAMPLE_LOG):
     return str(path)
 
 
+def _wait_for_search(qtbot, explorer, timeout=_WAIT_TIMEOUT_MS):
+    """v4.9.116 (US-73 part 1): _run_search()/_start_search() are now
+    genuinely async -- a call to _run_search() (directly, or indirectly
+    via a checkbox/combo/text-box trigger) starts a SearchWorker and
+    returns immediately, same as every other backgrounded worker in this
+    codebase (IngestWorker, StoreWorker, ...). Tests that check
+    results_table/histogram/match_count_label/_rows state right after
+    triggering a search need to wait for it to actually land first --
+    this is that wait, shared everywhere it's needed rather than
+    reinvented per test. Waiting on `_search_in_flight` going back to
+    False (not e.g. a fixed sleep) means this is exactly as fast as the
+    real search is, and still catches a hang as a real test failure via
+    qtbot's own timeout rather than a flaky race.
+
+    US-84 (2026-09-03): also waits for `_sources_rebuilding`/
+    `_sources_rebuild_pending` to settle -- `_rebuild_sources()` was
+    converted to the same async shape this same day (see that method's
+    own docstring), and it's what actually calls `_run_search()` on
+    `ExplorerView.__init__`'s own first rebuild (and on every later
+    `IngestedStore.resultsChanged`), from its OWN completion callback,
+    not synchronously inline anymore. Checking `_search_in_flight` alone
+    right after construction/a resultsChanged trigger would race: at that
+    exact instant the sources fetch may still be in flight and
+    `_run_search()` may not have been called yet at all, so
+    `_search_in_flight` reads False not because the search finished but
+    because it hasn't started -- `qtbot.waitUntil` would then return
+    immediately on a false positive. Waiting on all three flags together
+    closes that race: the combined condition only reads True once the
+    whole "fetch fresh sources -> update selection -> run search" chain
+    has genuinely settled."""
+    qtbot.waitUntil(
+        lambda: not explorer._sources_rebuilding
+        and not explorer._sources_rebuild_pending
+        and not explorer._search_in_flight,
+        timeout=timeout,
+    )
+
+
 def test_filter_panel_hidden_until_real_data_exists(qtbot):
     win = MainWindow()
     qtbot.addWidget(win)
@@ -486,6 +524,79 @@ def test_results_and_detail_panel_live_in_a_draggable_vertical_splitter(qtbot, t
     assert explorer.detail_scroll.widgetResizable() is True
 
 
+def test_dragging_the_separator_between_results_and_detail_actually_resizes_them(qtbot, tmp_path):
+    # 2026-08-23 (AC per Gal: "please fix the expand of record details
+    # window" -- clarified via follow-up questions to mean "the
+    # separator [between the results table and the Record detail panel]
+    # -- nothing happens when I drag it", not the Collapse/Expand button
+    # and not the whole app window). Root-caused by measuring real Qt
+    # size hints rather than guessing: filter_panel_content (Severity +
+    # Source + all 7 Tag checkboxes + Time range, all expanded, nothing
+    # scrollable) had grown to ~700px of real minimum height. Because it
+    # sits inside results_container -- the splitter's FIRST pane, beside
+    # the results table -- that ~700px became part of
+    # results_container's own minimumSizeHint. With
+    # _explorer_splitter.setChildrenCollapsible(False), once that
+    # minimum met or exceeded the splitter's total available height
+    # there was zero slack left for the splitter to redistribute AT ALL:
+    # measured directly, results_container's minimumSizeHint was 723px
+    # against a 703px-tall splitter, so both panes were pinned to their
+    # bare minimums and every drag target produced the exact same pair
+    # of sizes. Fixed the same way detail_content/detail_scroll (above)
+    # was already fixed for the identical problem on 2026-08-13: wrap
+    # filter_panel_content in its own QScrollArea (filter_panel_scroll)
+    # so it can be given LESS than its full natural height -- reachable
+    # by scrolling -- instead of demanding a giant reserved minimum no
+    # matter what.
+    #
+    # This test drives the splitter the same way a real drag does
+    # (QSplitter.moveSplitter(), the same call QSplitterHandle's own
+    # mouse handling makes) and checks it actually responds differently
+    # to different target positions -- the literal "nothing happens when
+    # I drag it" symptom, made concrete and regression-proof.
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1400, 900)
+    win.go_to("explorer")
+    explorer = win._views["explorer"]
+    _ingest(win, qtbot, tmp_path)
+    explorer.resize(1400, 820)
+    qtbot.wait(0)
+
+    explorer._on_row_clicked(0, 0)
+    qtbot.wait(0)
+
+    splitter = explorer._explorer_splitter
+    results_container = splitter.widget(0)
+
+    # Regression guard on the actual root cause: the Filters sidebar must
+    # never be allowed to inflate results_container's minimum back up to
+    # (or past) a realistic splitter height, no matter how many
+    # severities/tags/time-range controls it grows to include later.
+    assert results_container.minimumSizeHint().height() < 300, (
+        "results_container's minimum height crept back up -- something in "
+        "the Filters sidebar (or elsewhere in this pane) is no longer "
+        "scrollable, which will silently freeze the results/detail "
+        "splitter again exactly like the original bug"
+    )
+
+    total_height = splitter.height()
+    assert total_height > 0
+
+    splitter.moveSplitter(total_height // 4, 1)
+    sizes_small_top = splitter.sizes()
+
+    splitter.moveSplitter((total_height * 3) // 4, 1)
+    sizes_big_top = splitter.sizes()
+
+    # The two drags asked for very different splits -- confirm the
+    # splitter actually produced two DIFFERENT results instead of
+    # snapping back to the same frozen pair both times (the exact
+    # "dragging it does nothing" bug Gal reported).
+    assert sizes_small_top != sizes_big_top
+    assert sizes_big_top[0] > sizes_small_top[0]
+
+
 # ==== search() background-threading (v4.9.10, AC per Gal: "still stall
 # several seconds" -- root-caused via v4.9.8's own diagnostic logging to
 # a broad filtered query taking 5.6-12+ seconds on the UI thread). Every
@@ -506,11 +617,13 @@ def test_run_search_against_a_real_database_uses_the_worker_and_returns_correct_
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
 
-    # __init__ -> _rebuild() -> _run_search() already ran synchronously
-    # from this test's own point of view (the nested QEventLoop blocks
-    # until the worker's real background thread finishes) -- by the time
-    # the constructor returns, real results must already be rendered,
-    # exactly like the :memory: path.
+    # __init__ -> _rebuild() -> _run_search() starts a real SearchWorker
+    # and returns immediately (v4.9.116, genuinely async) -- wait for it
+    # to actually land before checking the rendered results, same as the
+    # :memory: path (which stays synchronous, needing no wait) would have
+    # shown by the time the constructor returned under the old, blocking
+    # design.
+    _wait_for_search(qtbot, explorer)
     assert explorer.results_table.rowCount() == 5
     assert not explorer.filter_panel.isHidden()
 
@@ -526,9 +639,11 @@ def test_run_search_against_a_real_database_still_surfaces_query_errors(qtbot, t
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     explorer.search_box.setText("severity:ERROR AND")  # invalid syntax
     QTest.keyClick(explorer.search_box, Qt.Key.Key_Return)
+    _wait_for_search(qtbot, explorer)
 
     assert not explorer.query_error_label.isHidden()
     assert explorer.results_table.rowCount() == 0
@@ -560,6 +675,77 @@ def test_run_search_while_already_in_flight_defers_instead_of_starting_a_second_
     assert explorer._search_pending_rerun is True
 
 
+def test_finish_search_starts_a_fresh_run_for_each_pending_rerun(qtbot, tmp_path, monkeypatch):
+    # 2026-08-25 (US-40 part 6): real py-spy dump against Gal's live
+    # process once caught SIX `_run_search` frames stacked on top of each
+    # other -- the old code ended a pending rerun with a genuine recursive
+    # `self._run_search()` call while still sitting inside a nested
+    # QEventLoop wait, and Python doesn't tail-call-optimize, so every
+    # earlier rerun's frame (and its own live nested loop) stayed on the
+    # stack underneath the newest one.
+    #
+    # v4.9.116 (2026-08-31, US-73 part 1) removed the nested QEventLoop
+    # entirely -- _run_search() now always returns immediately, so there
+    # is no stack frame left for a rerun to pile onto in the first place;
+    # the "loop instead of recurse" mechanism the old version of this test
+    # exercised is structurally impossible to reintroduce as a stack-depth
+    # bug anymore, so counting stack frames no longer proves anything
+    # meaningful. What still needs to keep working: _finish_search() (the
+    # shared completion path every _start_search() exit funnels through)
+    # must actually start exactly one fresh _run_search() per pending
+    # rerun flag it sees, so a burst of filter changes landing mid-search
+    # still converges on the latest filter state rather than silently
+    # dropping the rerun.
+    db_path = str(tmp_path / "coalesce_reruns.db")
+    path = tmp_path / "sample.log"
+    path.write_text(_SAMPLE_LOG, encoding="utf-8")
+    seed = SearchService(db_path=db_path)
+    seed.add_records(ingest_file(str(path)).records)
+    seed.close()
+
+    service = SearchService(db_path=db_path)
+    explorer = ExplorerView(search_service=service)
+    qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
+
+    calls = {"n": 0}
+    monkeypatch.setattr(explorer, "_run_search", lambda: calls.__setitem__("n", calls["n"] + 1))
+
+    explorer._search_in_flight = True
+    explorer._search_pending_rerun = True
+    explorer._search_started_at = 0.0
+    explorer._finish_search()
+
+    assert calls["n"] == 1, "expected _finish_search() to start exactly one fresh _run_search() for the pending rerun"
+    assert explorer._search_in_flight is False
+    assert explorer._search_pending_rerun is False
+
+
+def test_finish_search_does_not_rerun_when_nothing_is_pending(qtbot, tmp_path, monkeypatch):
+    db_path = str(tmp_path / "no_pending_rerun.db")
+    path = tmp_path / "sample.log"
+    path.write_text(_SAMPLE_LOG, encoding="utf-8")
+    seed = SearchService(db_path=db_path)
+    seed.add_records(ingest_file(str(path)).records)
+    seed.close()
+
+    service = SearchService(db_path=db_path)
+    explorer = ExplorerView(search_service=service)
+    qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)
+
+    calls = {"n": 0}
+    monkeypatch.setattr(explorer, "_run_search", lambda: calls.__setitem__("n", calls["n"] + 1))
+
+    explorer._search_in_flight = True
+    explorer._search_pending_rerun = False
+    explorer._search_started_at = 0.0
+    explorer._finish_search()
+
+    assert calls["n"] == 0, "expected no rerun when _search_pending_rerun was never set"
+    assert explorer._search_in_flight is False
+
+
 # ==== "Searching..." indicator + visible error on a genuine background
 # failure (v4.9.11, AC per Gal: "there is delay in log explorer while
 # waiting for search results" -- investigated against a real logscan.log
@@ -581,6 +767,7 @@ def test_a_searching_indicator_is_shown_while_a_real_search_is_in_flight(qtbot, 
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     from logscan_desktop_app.search_worker import SearchWorker
 
@@ -589,11 +776,13 @@ def test_a_searching_indicator_is_shown_while_a_real_search_is_in_flight(qtbot, 
 
     def spying_start(self):
         # Called on the main thread, synchronously, the instant BEFORE the
-        # background thread actually spawns -- _run_search_uninstrumented()
-        # has already set match_count_label's text by this point and is
-        # about to block inside the nested QEventLoop, so this is exactly
-        # what a person would see on screen for the search's whole
-        # duration. Reading the label here is safe (still the main thread).
+        # background thread actually spawns -- _start_search() has already
+        # set match_count_label's text by this point and is about to
+        # return (the real search now runs fully asynchronously -- v4.9.116
+        # -- but this hook still fires before that happens either way), so
+        # this is exactly what a person would see on screen for the
+        # search's whole duration. Reading the label here is safe (still
+        # the main thread).
         captured["text"] = explorer.match_count_label.text()
         # isHidden(), not isVisible() -- this widget's window is never
         # .show()-n in this test, and isVisible() reflects the whole
@@ -608,6 +797,7 @@ def test_a_searching_indicator_is_shown_while_a_real_search_is_in_flight(qtbot, 
 
     assert captured["text"] == "Searching…"
     assert not captured["hidden"]
+    _wait_for_search(qtbot, explorer)  # let the real worker finish before teardown
 
 
 def test_the_searching_indicator_is_replaced_once_real_results_land(qtbot, tmp_path):
@@ -635,8 +825,10 @@ def test_the_searching_indicator_is_replaced_once_real_results_land(qtbot, tmp_p
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
 
-    # By the time _run_search() (called via __init__ -> _rebuild()) has
-    # returned, the nested QEventLoop has already run to completion.
+    # __init__ -> _rebuild() -> _run_search() starts a real search and
+    # returns immediately (v4.9.116, genuinely async) -- wait for it to
+    # actually land before checking the final label state.
+    _wait_for_search(qtbot, explorer)
     assert not explorer.match_count_label.isHidden()
     assert "Searching" not in explorer.match_count_label.text()
     assert "matching record" in explorer.match_count_label.text()
@@ -665,6 +857,7 @@ def test_the_searching_indicator_text_is_replaced_when_results_are_truncated(qtb
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)
 
     assert not explorer.match_count_label.isHidden()
     assert "Searching" not in explorer.match_count_label.text()
@@ -698,6 +891,7 @@ def test_a_genuine_background_search_failure_shows_a_visible_message_not_just_a_
     # filter change would.
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)
 
     assert not explorer.query_error_label.isHidden()
     assert "simulated: database is locked" in explorer.query_error_label.text()
@@ -798,7 +992,7 @@ def test_match_count_explains_a_fully_hidden_page_instead_of_looking_like_zero_m
     assert "hidden by default" not in explorer.match_count_label.text()
 
 
-def test_checking_every_tag_checkbox_reveals_hidden_rows_instead_of_falling_back_to_no_filter(qtbot, tmp_path):
+def test_checking_every_tag_checkbox_shows_everything_instead_of_falling_back_to_no_filter(qtbot, tmp_path):
     """US-55, real bug, 2026-08-23, per Gal's screenshot + logscan.log:
     checking ALL 7 Tag checkboxes still showed the "hidden by default --
     check that tag" message, as if no tag filter had been applied at all.
@@ -809,14 +1003,17 @@ def test_checking_every_tag_checkbox_reveals_hidden_rows_instead_of_falling_back
     multiple boxes), which re-triggered the exact default-hide-noise
     behavior the message itself was telling him to fix.
 
-    This test ingests a mix of a no_native_severity-tagged row (Mac.log-
-    shaped, hidden by default) and a plain, untagged row, then checks
-    EVERY Tag checkbox at once and confirms the tagged row is now
-    revealed. It also confirms the plain untagged row correctly drops
-    OUT of view once every tag box is checked -- unlike severity/source,
-    "every box checked" is a real, narrower filter for tags (see
-    search_service.py's SearchService.search() docstring), not a
-    "show everything" no-op."""
+    v4.9.61 correction: the FIRST fix for this made "every tag checked"
+    filter down to ONLY tagged rows -- but Gal then checked every
+    Severity/Source/Tag box at once (a natural "clear all my filters"
+    action) and got a genuine "0 matching records" against his real
+    database, evidenced directly in his own logscan.log
+    (`tags=[...all 7...]` logging `0/0 matches`), because nothing he'd
+    ingested at that point happened to carry any of the 7 known tags.
+    Reverted to match severities/sources' own "every box checked == no
+    filter" convention: this test now confirms checking every Tag box
+    shows BOTH the previously-hidden no_native_severity row AND the
+    plain untagged row -- true "no filter," not "tagged rows only"."""
     win = MainWindow()
     qtbot.addWidget(win)
     explorer = win._views["explorer"]
@@ -839,14 +1036,15 @@ def test_checking_every_tag_checkbox_reveals_hidden_rows_instead_of_falling_back
     for box in explorer._tag_checks.values():
         box.setChecked(True)
 
-    assert explorer.results_table.rowCount() == 1, (
-        "checking every Tag box must reveal the hidden no_native_severity row -- "
-        "before the fix this stayed stuck showing the same page as the default view"
+    assert explorer.results_table.rowCount() == 2, (
+        "checking every Tag box must show EVERYTHING -- the previously-hidden "
+        "no_native_severity row AND the plain untagged row -- not fall back to "
+        "no filter (the original bug) and not narrow to tagged-rows-only either "
+        "(US-55's first, since-corrected fix)"
     )
-    # The one row now shown must be the previously-hidden Mac.log line, NOT
-    # the plain "starting up" line -- "every tag checked" filters TO tagged
-    # rows, it doesn't fall back to "show everything".
-    assert "AirPort" in explorer._rows[0].message
+    shown_messages = {row.message for row in explorer._rows}
+    assert "AirPort: Link Down on awdl0. Reason 1 (Unspecified)." in shown_messages
+    assert "starting up" in shown_messages
 
     # Unchecking back down to zero boxes returns to the default view.
     for box in explorer._tag_checks.values():
@@ -984,11 +1182,20 @@ def test_deleteLater_called_explicitly_after_wait_never_crashes_under_the_same_c
 
 def test_many_consecutive_real_searches_against_an_on_disk_db_never_crash(qtbot, tmp_path):
     """Belt-and-suspenders end-to-end check, on top of the two mechanism
-    tests above: runs a real SearchWorker/on-disk-database search, back to
-    back, many times in a tight loop (raising the odds of catching a
-    real-world-shaped timing issue, the same way production eventually
-    did) and confirms none of them raise -- i.e. Log Explorer keeps
-    returning real results instead of getting stuck on "Searching..."."""
+    tests above: fires many real search triggers back to back, in a tight
+    loop (raising the odds of catching a real-world-shaped timing issue,
+    the same way production eventually did) and confirms none of them
+    raise. Log Explorer keeps returning real results, not getting stuck
+    on "Searching..." forever.
+
+    v4.9.116 (US-73 part 1): _run_search() is now genuinely async, so most
+    of these 30 rapid-fire calls land while an earlier one is still in
+    flight and get coalesced via _search_pending_rerun -- exactly what a
+    real burst of filter changes does in production now. The label
+    legitimately DOES read "Searching..." for stretches of the loop
+    (that's the whole point of a real in-flight indicator); what still
+    has to hold is that nothing raises anywhere in the burst, and the
+    whole thing settles on a real result once it's done, not stuck."""
     db_path = str(tmp_path / "many_searches.db")
     path = tmp_path / "sample.log"
     path.write_text(_SAMPLE_LOG, encoding="utf-8")
@@ -999,11 +1206,13 @@ def test_many_consecutive_real_searches_against_an_on_disk_db_never_crash(qtbot,
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     for i in range(30):
         explorer.search_box.setText(f"error {i}")
-        explorer._run_search()  # never raises, and always leaves a real (non-"Searching...") state
-        assert "Searching" not in explorer.match_count_label.text() or explorer.match_count_label.isHidden()
+        explorer._run_search()  # never raises
+    _wait_for_search(qtbot, explorer)  # let the burst fully settle
+    assert "Searching" not in explorer.match_count_label.text() or explorer.match_count_label.isHidden()
 
 
 # ==== v4.9.13: logging for Log Explorer's filter interactions (AC per
@@ -1113,6 +1322,7 @@ def test_row_click_against_a_real_database_uses_the_worker_and_returns_correct_c
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     assert explorer.results_table.rowCount() == 5
     explorer._on_row_clicked(2, 0)  # the ERROR row, from a real on-disk db -> real ContextLinesWorker
@@ -1142,6 +1352,7 @@ def test_row_click_while_a_real_context_lines_worker_fails_shows_no_crash_and_em
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     from logscan_desktop_app.context_lines_worker import ContextLinesWorker
 
@@ -1172,6 +1383,7 @@ def test_row_click_against_a_real_database_uses_a_background_thread(qtbot, tmp_p
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     from logscan_desktop_app.context_lines_worker import ContextLinesWorker
 
@@ -1251,6 +1463,7 @@ def test_clicking_a_second_row_while_the_first_is_still_loading_never_corrupts_t
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     row_a_index = next(i for i, r in enumerate(explorer._rows) if r.source_path.endswith("sample_a.log"))
     row_b_index = next(i for i, r in enumerate(explorer._rows) if r.source_path.endswith("sample_b.log"))
@@ -1311,6 +1524,115 @@ def test_clicking_a_second_row_while_the_first_is_still_loading_never_corrupts_t
     )
 
 
+def test_a_burst_of_rapid_clicks_while_a_lookup_is_in_flight_costs_only_one_more_lookup(qtbot, tmp_path):
+    """2026-08-29 regression test for Fix 2 of the same-session
+    concurrent-slowness investigation (Gal's real logscan.log: SEVEN
+    overlapping "_on_row_clicked: full click->detail cycle" lines, 32-51s
+    EACH, all finishing within the same second -- a rapid burst of row
+    clicks landing during heavy concurrent DB contention).
+
+    The companion reentrancy test above
+    (test_clicking_a_second_row_while_the_first_is_still_loading_never_
+    corrupts_the_panel) already proves CORRECTNESS: a stale render can't
+    corrupt the panel. It does NOT prove COST -- that test only ever
+    fires one extra click, so its own assertion (triggered["count"] == 2)
+    can't distinguish "coalesced" from "just happened to only be clicked
+    twice". This test fires a BURST of three extra clicks (rows B, C, D)
+    all while row A's lookup is still in flight, and asserts the total
+    number of real ContextLinesWorker.run() calls is still only 2 -- row
+    A's own (now-stale) lookup, plus exactly ONE more for wherever the
+    burst settled (row D, the last click) -- never one per click (which
+    would be 4). This is the actual claim `_render_detail()`'s own
+    coalescing wrapper makes (see its docstring): `_context_lookup_in_
+    flight` means a click landing mid-lookup never starts its own new
+    worker, it just overwrites `_pending_detail_row`; only the FIRST
+    click after the in-flight lookup finishes gets a real lookup of its
+    own."""
+    import unittest.mock
+
+    db_path = str(tmp_path / "click_storm.db")
+    paths = []
+    for name in ("sample_a.log", "sample_b.log", "sample_c.log", "sample_d.log"):
+        p = tmp_path / name
+        p.write_text(_SAMPLE_LOG, encoding="utf-8")
+        paths.append(str(p))
+    seed = SearchService(db_path=db_path)
+    for p in paths:
+        seed.add_records(ingest_file(p).records)
+    seed.close()
+
+    service = SearchService(db_path=db_path)
+    explorer = ExplorerView(search_service=service)
+    qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
+
+    row_index = {
+        name: next(i for i, r in enumerate(explorer._rows) if r.source_path.endswith(name))
+        for name in ("sample_a.log", "sample_b.log", "sample_c.log", "sample_d.log")
+    }
+
+    from logscan_desktop_app.context_lines_worker import ContextLinesWorker
+
+    real_run = ContextLinesWorker.run
+    triggered = {"count": 0}
+
+    def spying_run(self):
+        triggered["count"] += 1
+        real_run(self)
+
+    real_start = ContextLinesWorker.start
+    hooked = {"done": False}
+
+    def start_and_fire_a_click_burst(self, *args, **kwargs):
+        # Only row A's worker (the very first one) gets the hook -- every
+        # worker spawned as a result of the burst (there should be at
+        # most one more) must start and run completely normally,
+        # unhooked, same convention as the reentrancy test above.
+        if not hooked["done"]:
+            hooked["done"] = True
+
+            def _fire_burst():
+                explorer._on_row_clicked(row_index["sample_b.log"], 0)
+                explorer._on_row_clicked(row_index["sample_c.log"], 0)
+                explorer._on_row_clicked(row_index["sample_d.log"], 0)
+
+            self.started.connect(_fire_burst)
+        real_start(self, *args, **kwargs)
+
+    with unittest.mock.patch.object(ContextLinesWorker, "run", spying_run), unittest.mock.patch.object(
+        ContextLinesWorker, "start", start_and_fire_a_click_burst
+    ):
+        explorer._on_row_clicked(row_index["sample_a.log"], 0)  # must not raise or hang
+
+    # The whole point of the coalescing guard: 4 total clicks (A, B, C, D)
+    # must cost only 2 real lookups -- A's own (superseded) one, plus
+    # exactly one more for D (the burst's final settle point) -- never
+    # one per click (which would be 4).
+    assert triggered["count"] == 2, (
+        f"expected exactly 2 real ContextLinesWorker runs (A's + D's settled one), "
+        f"got {triggered['count']} -- a click landing mid-lookup should coalesce, "
+        "not start its own new lookup"
+    )
+
+    # And the panel must show ONLY row D's content -- the burst's last click.
+    fields_text = None
+    context_panel_count = 0
+    for i in range(explorer._detail_layout.count()):
+        widget = explorer._detail_layout.itemAt(i).widget()
+        if widget is None:
+            continue
+        if widget.objectName() == "explorer-detail-fields":
+            fields_text = widget.text()
+        if isinstance(widget, ContextLinesPanel):
+            context_panel_count += 1
+
+    assert fields_text is not None
+    assert "sample_d.log" in fields_text, f"expected row D's source in the rendered fields, got: {fields_text!r}"
+    assert context_panel_count == 1, (
+        f"expected exactly one context-lines panel (row D's), found {context_panel_count}"
+    )
+
+
 def test_row_click_still_in_flight_when_results_are_refiltered_never_shows_stale_detail(qtbot, tmp_path):
     """2026-08-21 regression test for the real "record_details_display_bug"
     Gal reported via a Steps Recorder capture: a `severity:unknown or
@@ -1348,6 +1670,7 @@ def test_row_click_still_in_flight_when_results_are_refiltered_never_shows_stale
     service = SearchService(db_path=db_path)
     explorer = ExplorerView(search_service=service)
     qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
 
     error_row_index = next(i for i, r in enumerate(explorer._rows) if r.severity == "ERROR")
 
@@ -1378,6 +1701,13 @@ def test_row_click_still_in_flight_when_results_are_refiltered_never_shows_stale
         ContextLinesWorker, "start", start_and_refilter_away_this_row
     ):
         explorer._on_row_clicked(error_row_index, 0)  # must not raise or hang
+
+    # v4.9.116 (US-73 part 1): the re-filter fired from inside the
+    # ContextLinesWorker's own nested-QEventLoop wait kicks off the now-
+    # async _start_search() -- it is no longer guaranteed to have already
+    # landed by the time that nested loop returns, so wait for it here
+    # rather than asserting on results_table immediately.
+    _wait_for_search(qtbot, explorer)
 
     assert triggered["count"] == 1  # the ERROR row's own lookup really did run
     assert explorer.results_table.rowCount() == 1  # the re-filter to WARN really did narrow the table
@@ -1452,16 +1782,22 @@ def test_apply_external_filter_runs_exactly_one_search(qtbot, tmp_path, monkeypa
     _ingest(win, qtbot, tmp_path)
 
     call_count = {"n": 0}
-    real_run_search = explorer._run_search_uninstrumented
+    real_start_search = explorer._start_search
 
-    def counting_run_search():
+    def counting_start_search():
         call_count["n"] += 1
-        real_run_search()
+        real_start_search()
 
-    monkeypatch.setattr(explorer, "_run_search_uninstrumented", counting_run_search)
+    # v4.9.116 (US-73 part 1): _run_search_uninstrumented() was renamed to
+    # _start_search() when Explorer search became async -- same "count how
+    # many times the real search actually kicks off" technique, just against
+    # the new name.
+    monkeypatch.setattr(explorer, "_start_search", counting_start_search)
 
     explorer.apply_external_filter(
         severities=("ERROR",), since="2026-08-11T00:00:00+00:00", until="2026-08-11T23:59:59+00:00"
     )
 
     assert call_count["n"] == 1
+
+    _wait_for_search(qtbot, explorer)  # let the real search land before teardown

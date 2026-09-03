@@ -182,6 +182,55 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         background: #f1f5f9;
         color: #94a3b8;
     }}
+    /* Added 2026-08-31 (AC per Gal: "Please open new bug to fix the black
+    background in the date and time picker" -- a real screenshot of Log
+    Explorer's "Time range" preset dropdown open, showing "All time"/
+    "Last 1 hour"/"Last 24 hours"/"Last 7 days" on a near-black background
+    with barely-visible text). Same bug class, same root cause, as every
+    other rule in this block: QComboBox was never styled here at all, so
+    both its closed/collapsed box AND its open popup list fell back to the
+    OS/Qt default (dark) palette instead of this app's light theme -- the
+    exact "unstyled widget renders in a dark OS palette" pattern already
+    fixed for QLineEdit/QScrollArea/QTableCornerButton/QScrollBar/QDialog/
+    QSplitter above, just never yet hit for QComboBox until now. Two real
+    combo boxes exist in this app today (explorer_view.py's Time range
+    preset picker, alert_rules_dialog.py's rule-type picker) -- both
+    inherit this one app-wide rule automatically, same as every other
+    widget-type selector in this file, so neither (nor any future
+    QComboBox) needs its own styling call. The popup itself is a SEPARATE
+    top-level widget in Qt (not a child of the combo box in the normal
+    parent/stylesheet-inheritance sense), so it needs its own explicit
+    `QComboBox QAbstractItemView` selector -- styling just the closed box
+    would have left the open dropdown list still falling back to the dark
+    OS default, which is exactly what Gal's screenshot shows. */
+    QComboBox {{
+        background: #ffffff;
+        color: #1f2937;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        padding: 5px 8px;
+        selection-background-color: {ACCENT};
+        selection-color: #ffffff;
+    }}
+    QComboBox:focus {{
+        border: 1px solid {ACCENT};
+    }}
+    QComboBox:disabled {{
+        background: #f1f5f9;
+        color: #94a3b8;
+    }}
+    QComboBox::drop-down {{
+        border: none;
+        width: 20px;
+    }}
+    QComboBox QAbstractItemView {{
+        background: #ffffff;
+        color: #1f2937;
+        border: 1px solid #cbd5e1;
+        outline: none;
+        selection-background-color: {ACCENT_LIGHT};
+        selection-color: #1f2937;
+    }}
     /* Same reasoning as QLineEdit above -- the Source filter's checkbox
     list is wrapped in a QScrollArea (see explorer_view.py's
     _build_filter_panel()) that was never styled, so its viewport

@@ -41,7 +41,10 @@ class RankedIssuesWorker(QThread):
         started = time.perf_counter()
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False (2026-08-24): see schema.connect()'s
+            # own docstring -- pure-read, opened-and-closed-every-call
+            # connection; not this call's job to checkpoint the WAL.
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             detection_service = DetectionService(search_service)
             ranked_result = detection_service.ranked_issues()
         except Exception as exc:

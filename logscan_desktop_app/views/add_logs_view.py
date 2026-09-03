@@ -17,13 +17,13 @@ froze the entire app (Windows literally showed "Not Responding") with no
 way to stop it. Files are now ingested one at a time on a background
 IngestWorker (ingest_worker.py); this view stays fully responsive the
 whole time, shows live progress ("reading"/"parsing" counts), and a
-Cancel button can abort the file currently in flight (any others already
-queued are dropped too, per Gal's "let me get back to work" framing --
-Cancel means "stop, I'll deal with this later," not "skip to the next
-one"). ingest_paths() -- the seam tests drive directly -- is now
-fire-and-forget: it queues the paths and returns immediately; callers
-(including tests) watch the IngestedStore's resultsChanged signal or
-poll has_any_records() to know when a file has actually landed.
+Cancel button can abort the file currently in flight. (Originally, any
+other files already queued behind it were dropped too -- see the US-57
+note below for why that changed.) ingest_paths() -- the seam tests drive
+directly -- is now fire-and-forget: it queues the paths and returns
+immediately; callers (including tests) watch the IngestedStore's
+resultsChanged signal or poll has_any_records() to know when a file has
+actually landed.
 
 Persistent search index (US-14, 2026-08-12): every successfully-ingested
 record is now ALSO written into `SearchService` (US-07's SQLite store),
@@ -56,6 +56,62 @@ match (nothing about the file has changed since it was last fully
 imported) is skipped straight to a "already imported" recent-list entry
 instead of being queued for parsing. See `_should_skip_unchanged()` and
 `_add_skipped_item()` below.
+
+Content-hash fallback for the skip check (2026-08-23, AC per Gal: "IS
+THIS NOEMAL?" against a real logscan.log showing a 220MB, OneDrive-synced
+access.log being fully re-parsed for ~7 minutes, storing 0/20000 new
+records every single chunk, even though Gal confirmed he'd only re-added
+files already imported before -- no data was lost, but the exact-match
+(size, mtime) check above was supposed to prevent exactly this wasted
+work, and didn't). Root cause: cloud-sync clients like OneDrive can touch
+a file's mtime during their own sync/hydration cycle without changing a
+single byte of its real content, which silently defeats an exact mtime
+match every time it happens. `_should_skip_unchanged()` now falls back,
+when size still matches but mtime doesn't, to comparing the file's actual
+content via a whole-file hash (`search_service.hash_file_contents()`)
+against the hash recorded the last time this file was fully imported --
+real content, not just metadata. See that method's own comment for the
+full mechanism, including why this fallback is a real (if much smaller)
+synchronous cost rather than a free check like the one above it.
+
+Cross-path duplicate CONTENT detection (US-70, 2026-08-31, per Gal:
+"Please open a bug for fixing duplications files parsing when the same
+file import from different path logscan reimport and reparse it" --
+backed by two real pairs in his own logscan.log,
+`network_log_samples.txt`/`network_log_samples (1).txt` and
+`abnormal_label.txt`/`abnormal_label(1).txt`, each imported minutes
+apart with identical size and record count). Distinct from the
+already-imported/unchanged check right above this note: that check is
+about the SAME path re-seeing itself; this is two genuinely DIFFERENT
+paths (the classic Windows/browser "keep both" duplicate-download
+naming pattern) that happen to hold identical bytes -- nothing above
+ever compares content ACROSS two different paths. Gal's own confirmed
+scope (asked directly, three questions, one follow-up): exact whole-
+file content hash match, same size, same base name (loosened to ignore
+a " (1)"/"(1)"-style suffix -- see search_service._normalized_
+basename()), and -- unlike the silent skip above -- ASK the user each
+time via a real `QMessageBox.question()` prompt rather than silently
+skipping or silently importing. See `_check_cross_path_duplicate()` and
+`search_service.SearchService.find_cross_path_duplicate()` for the
+mechanism (a cheap size+name SQL lookup first, real file hashing only
+when a plausible candidate already exists).
+
+Cancel now only stops the current file, not the whole queue (US-57,
+2026-08-25, per Gal: "canceling one import cancels all the imports in
+q" -- confirmed against his own logscan.log, which showed a Cancel
+click during file 1 of a 14-file queue silently dropping the other 13,
+with zero log line for any of them). This is a deliberate reversal of
+the original 2026-08-1x behavior documented above (dropping the rest of
+the queue on Cancel was itself an intentional AC at the time, per Gal's
+"keep working" framing) -- his later, more specific report supersedes
+that earlier reading. See `_on_cancel_clicked()`'s own comment for the
+mechanics: none of its three cancel branches clear `self._queue` any
+longer, so the `_start_next()` call each one already ends with (via
+`_on_worker_cancelled()`/`_finish_file()`) simply picks up whatever's
+still queued instead of finding it emptied out. The "Cancelled..."
+status message now also says "Any other queued files will continue
+processing." whenever the queue is non-empty at cancel time, so this
+is never a silent surprise.
 """
 
 from __future__ import annotations
@@ -72,6 +128,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -81,7 +138,7 @@ from logscan_desktop_app.app_logging import get_logger
 from logscan_desktop_app.ingest_pipeline import IngestResult
 from logscan_desktop_app.ingest_worker import IngestWorker
 from logscan_desktop_app.ingested_store import IngestedStore
-from logscan_desktop_app.search_service import SearchService
+from logscan_desktop_app.search_service import SearchService, hash_file_contents
 from logscan_desktop_app.store_worker import StoreWorker, _STORE_PROGRESS_EVERY
 from logscan_desktop_app.widgets import make_badge_row
 
@@ -279,6 +336,11 @@ class AddLogsView(QWidget):
                 self._add_skipped_item(path)
                 skipped += 1
                 continue
+            duplicate_of = self._check_cross_path_duplicate(path)
+            if duplicate_of is not None and not self._confirm_import_despite_duplicate(path, duplicate_of):
+                self._add_duplicate_skipped_item(path, duplicate_of)
+                skipped += 1
+                continue
             self._queue.append(path)
         if skipped:
             logger.info("ingest_paths: %d of %d path(s) skipped as already-imported/unchanged", skipped, len(paths))
@@ -316,7 +378,46 @@ class AddLogsView(QWidget):
         if fingerprint is None:
             return False
         size, mtime = fingerprint
-        return stat.st_size == size and stat.st_mtime == mtime
+        if stat.st_size == size and stat.st_mtime == mtime:
+            return True
+
+        # 2026-08-23 (AC per Gal -- see module docstring and
+        # search_service.hash_file_contents()'s own docstring for the
+        # full root-cause writeup). Fallback for exactly the case the
+        # exact-match check above can't handle: a cloud-sync client
+        # (OneDrive, confirmed in Gal's own logscan.log path) touched
+        # this file's mtime without changing a byte of its content. Only
+        # even attempted when the SIZE still matches exactly -- a real
+        # content change to any log file this project has ever seen
+        # always changes its size (lines get appended, never silently
+        # rewritten byte-for-byte at the same length), so a size
+        # mismatch is treated as a real change, same as before, with no
+        # hashing needed.
+        if stat.st_size != size:
+            return False
+        previous_hash = self._search_service.file_content_hash(path)
+        if previous_hash is None:
+            # Recorded before this fix existed, or hashing failed last
+            # time it was imported -- nothing to compare against, so fall
+            # through to a real re-parse exactly like before this fix.
+            # That re-parse's own _finish_file() call below records a
+            # hash this time, so this exact file won't need a full
+            # re-parse again the next time only its mtime drifts.
+            return False
+        current_hash = hash_file_contents(path)
+        if current_hash is not None and current_hash == previous_hash:
+            logger.info(
+                "Skipping already-imported file (mtime changed but content "
+                "did not -- confirmed via content hash, likely a cloud-sync "
+                "touch): %s",
+                path,
+            )
+            # Refresh the recorded mtime (keeping the same hash) so the
+            # NEXT check on this file hits the cheap size/mtime path
+            # above directly, without hashing again.
+            self._search_service.record_file_fingerprint(path, stat.st_size, stat.st_mtime, previous_hash)
+            return True
+        return False
 
     def _add_skipped_item(self, path: str) -> None:
         logger.info("Skipping already-imported, unchanged file: %s", path)
@@ -326,6 +427,63 @@ class AddLogsView(QWidget):
             "INFO",
             f"{filename} — {path}",
             meta="already imported -- unchanged since last import, skipped",
+        )
+        item.setSizeHint(row.sizeHint())
+        self.recent_list.insertItem(0, item)
+        self.recent_list.setItemWidget(item, row)
+
+    # ---- US-70 (2026-08-31): cross-path duplicate CONTENT detection --
+    # see module docstring's own section above for the full origin story
+    # and Gal's confirmed scope.
+
+    def _check_cross_path_duplicate(self, path: str) -> str | None:
+        """Returns the OTHER already-imported path `path`'s content
+        exactly duplicates, or None if there's no such duplicate (the
+        common case). `search_service` being None, or `path` failing to
+        `os.stat()`, both mean "can't check" -- same "unknown means don't
+        flag" principle `_should_skip_unchanged()` already uses right
+        above, never a false positive prompt."""
+        if self._search_service is None:
+            return None
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return self._search_service.find_cross_path_duplicate(path, stat.st_size)
+
+    def _confirm_import_despite_duplicate(self, path: str, duplicate_of: str) -> bool:
+        """Gal's explicitly confirmed UX for this (his own answer, #2 of
+        3): ASK every time a cross-path duplicate is found, never silently
+        skip and never silently import -- most control, most interruption,
+        by his own deliberate choice over the other two options offered.
+        Returns True (import anyway) only on an explicit Yes."""
+        filename = os.path.basename(path) or path
+        other_filename = os.path.basename(duplicate_of) or duplicate_of
+        answer = QMessageBox.question(
+            self,
+            "Duplicate file content detected",
+            f'"{filename}" has the exact same content as an already-imported '
+            f'file, "{other_filename}" ({duplicate_of}).\n\n'
+            "Import it anyway? Its records will be added again, which can "
+            "double-count toward Alert Center rules that read off stored "
+            "record counts.\n\n"
+            "Choose No to skip this file.",
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _add_duplicate_skipped_item(self, path: str, duplicate_of: str) -> None:
+        logger.info(
+            "Skipping cross-path duplicate (declined by user): %s -- identical content already imported as %s",
+            path,
+            duplicate_of,
+        )
+        filename = os.path.basename(path) or path
+        other_filename = os.path.basename(duplicate_of) or duplicate_of
+        item = QListWidgetItem()
+        row = make_badge_row(
+            "INFO",
+            f"{filename} — {path}",
+            meta=f"duplicate content of {other_filename} -- skipped by user choice",
         )
         item.setSizeHint(row.sizeHint())
         self.recent_list.insertItem(0, item)
@@ -590,7 +748,14 @@ class AddLogsView(QWidget):
         # either.
         if not cancelled and not result.error and self._search_service is not None and self._current_file_stat is not None:
             size, mtime = self._current_file_stat
-            self._search_service.record_file_fingerprint(result.file_path, size, mtime)
+            # result.content_hash (2026-08-23) is computed by IngestWorker
+            # on its own background thread, never here -- see that
+            # method's own comment for why. `None` is a normal, safe value
+            # here too (e.g. a non-streaming/":memory:" test path that
+            # never went through IngestWorker.run() at all) -- passing it
+            # through never wipes out a real hash recorded earlier
+            # (see record_file_fingerprint()'s own COALESCE).
+            self._search_service.record_file_fingerprint(result.file_path, size, mtime, result.content_hash)
         self._current_file_stat = None
         # search_service MUST be populated before _store.add_result()
         # below: that call synchronously emits IngestedStore.resultsChanged
@@ -618,9 +783,14 @@ class AddLogsView(QWidget):
             # needs its own message saying what actually happened (some
             # records kept, not all of them, not rolled back).
             self.status_label.setStyleSheet("color: #b45309;")
+            # US-57: same "continuing" disclosure as the parse-phase cancel
+            # message above -- self._queue at this point (before
+            # _start_next() below) still reflects whatever's left behind
+            # this file.
+            continuing_note = " Any other queued files will continue processing." if self._queue else ""
             self.status_label.setText(
                 f"Cancelled saving {filename} partway through -- records already stored were "
-                "kept, not rolled back. Re-add the file later to store the rest."
+                f"kept, not rolled back. Re-add the file later to store the rest.{continuing_note}"
             )
             self.status_label.setVisible(True)
         self._start_next()
@@ -641,13 +811,17 @@ class AddLogsView(QWidget):
         filename = os.path.basename(path) or path
         logger.info("Ingest cancelled during parsing: %s -- %d record(s) already stored, kept", path, stored_count)
         self.status_label.setStyleSheet("color: #b45309;")
+        # US-57: cancel only ever stops this one file now -- say so
+        # whenever anything else is still queued, so it's never a surprise
+        # that the next file starts automatically right after this message.
+        continuing_note = " Any other queued files will continue processing." if self._queue else ""
         if stored_count > 0:
             self.status_label.setText(
                 f"Cancelled ingesting {filename} after {stored_count:,} record(s) were already saved -- "
-                "kept, not rolled back. Re-add the file later to store the rest."
+                f"kept, not rolled back. Re-add the file later to store the rest.{continuing_note}"
             )
         else:
-            self.status_label.setText(f"Cancelled ingesting {filename} -- no records were added.")
+            self.status_label.setText(f"Cancelled ingesting {filename} -- no records were added.{continuing_note}")
         self.status_label.setVisible(True)
         self._start_next()
 
@@ -677,6 +851,22 @@ class AddLogsView(QWidget):
         # each with its own cooperative-cancel mechanism (STORE-via-
         # StoreWorker added 2026-08-12, v4.7 -- see store_worker.py's
         # module docstring for why storing moved to a background thread).
+        #
+        # US-57 (2026-08-25, per Gal: "canceling one import cancels all the
+        # imports in q" -- confirmed against Gal's own logscan.log, which
+        # showed a single Cancel click during file 1 of 14 silently
+        # dropping the other 13 with zero log line each, and the very next
+        # ingest_paths() call showing "queue depth before: 0"). Cancel now
+        # ONLY stops the file currently in flight -- it deliberately no
+        # longer clears self._queue. This REVERSES the original 2026-08-1x
+        # AC ("keep working" was read at the time as "stop and move on, not
+        # silently continue with the next file"); Gal's own later report is
+        # the new, current AC superseding that reading. Each of the three
+        # branches below already ends (via _on_worker_cancelled() or
+        # _finish_file()) by calling self._start_next() regardless of
+        # whether anything was cancelled -- simply no longer clearing the
+        # queue first is sufficient to make that call pick up the next
+        # queued file instead of finding an empty queue.
         logger.info(
             "Cancel clicked (phase=%s, queue depth=%d)",
             "storing" if (self._current_store_worker is not None or self._storing) else
@@ -693,7 +883,6 @@ class AddLogsView(QWidget):
             # for why) -- re-adding the same file later picks up only the
             # records that didn't make it in yet, via the existing
             # id-based dedup.
-            self._queue.clear()
             self._current_store_worker.request_cancel()
             self.cancel_button.setEnabled(False)
             self.cancel_button.setText("Cancelling…")
@@ -703,7 +892,6 @@ class AddLogsView(QWidget):
             # _store_records_sync()'s docstring) -- same cooperative-cancel
             # idea, just polled from the UI thread's processEvents() loop
             # instead of a worker thread, since there is no worker here.
-            self._queue.clear()
             self._store_cancel_requested = True
             self.cancel_button.setEnabled(False)
             self.cancel_button.setText("Cancelling…")
@@ -713,11 +901,7 @@ class AddLogsView(QWidget):
         # PARSE phase: cooperative -- the worker thread checks this flag
         # every ~2000 lines/records (see ingest_pipeline._PROGRESS_EVERY),
         # so it stops within a fraction of a second rather than instantly,
-        # and never mid-write to shared state. Cancelling also drops
-        # anything still queued behind it (AC per Gal: "keep working"
-        # means stop and move on, not silently continue with the next
-        # file).
-        self._queue.clear()
+        # and never mid-write to shared state.
         self._current_worker.request_cancel()
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Cancelling…")

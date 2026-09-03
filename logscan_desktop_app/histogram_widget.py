@@ -19,15 +19,26 @@ ExplorerView owns turning `rangeSelected` into a new search() call and a
 freshly recomputed bucket list, which is what keeps the chart and the
 table showing the exact same window rather than two views that could
 silently drift apart.
+
+US-66 (2026-08-27, AC per Gal: "every record in graph will be able to be
+clicked and the relevant logs lines appear in log explorer") extends this:
+a plain click on a single bar -- not just a dragged range -- now ALSO
+emits `rangeSelected`, scoped to just that one bucket's own (start, end).
+DashboardView already wires `rangeSelected` on its two histograms straight
+to "navigate to Log Explorer with this time range" (and severities, for
+the error-rate chart), so this one widget-level change is what makes
+every bar on Dashboard clickable with no DashboardView changes needed --
+see mouseReleaseEvent()'s own comment for how this is disambiguated from
+a double-click (which resets the zoom, an unrelated existing gesture).
 """
 
 from __future__ import annotations
 
 from typing import List, Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen
-from PySide6.QtWidgets import QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from logscan_desktop_app import theme
 from logscan_desktop_app.search_service import HistogramBucket
@@ -60,11 +71,17 @@ class HistogramWidget(QWidget):
         self._buckets: List[HistogramBucket] = []
         self._drag_start_x: Optional[float] = None
         self._drag_current_x: Optional[float] = None
+        # US-66 (2026-08-27): a plain click on a single bar now also
+        # navigates -- see mouseReleaseEvent()'s own comment for the full
+        # double-click disambiguation this requires.
+        self._pending_click_timer: Optional[QTimer] = None
+        self._suppress_next_click = False
 
     def set_buckets(self, buckets: List[HistogramBucket]) -> None:
         self._buckets = list(buckets)
         self._drag_start_x = None
         self._drag_current_x = None
+        self._cancel_pending_click()
         self.update()
 
     # ---- geometry helpers ----
@@ -163,19 +180,61 @@ class HistogramWidget(QWidget):
         self._drag_current_x = None
         self.update()
 
-        if abs(end_x - start_x) < _MIN_DRAG_PIXELS:
-            return  # a click, not a drag -- no zoom
-
-        left_index = self._bucket_index_for_x(min(start_x, end_x))
-        right_index = self._bucket_index_for_x(max(start_x, end_x))
-        if left_index is None or right_index is None:
+        if abs(end_x - start_x) >= _MIN_DRAG_PIXELS:
+            left_index = self._bucket_index_for_x(min(start_x, end_x))
+            right_index = self._bucket_index_for_x(max(start_x, end_x))
+            if left_index is None or right_index is None:
+                return
+            since = self._buckets[left_index].start
+            until = self._buckets[right_index].end
+            self.rangeSelected.emit(since, until)
             return
-        since = self._buckets[left_index].start
-        until = self._buckets[right_index].end
-        self.rangeSelected.emit(since, until)
+
+        # US-66 (2026-08-27, AC per Gal: "every record in graph will be
+        # able to be clicked and the relevant logs lines appear in log
+        # explorer") -- a plain click (0px of drag) on a single bar now
+        # also navigates, to just that one bucket's own time span,
+        # instead of being a pure no-op as it was before this fix.
+        #
+        # This release is ALSO the first half of every double-click
+        # (Qt's real event order for a double-click is: press, release,
+        # press, doubleClick, release) -- there is no way to tell, at
+        # this first release, whether a second click is about to follow
+        # it. So instead of emitting immediately, the navigation is
+        # deferred by exactly Qt's own double-click interval and
+        # cancelled in mouseDoubleClickEvent() below if a real double-
+        # click does land -- otherwise a double-click (meant to reset
+        # the zoom, see resetRequested below) would always fire a
+        # spurious single-bucket zoom just before undoing it.
+        #
+        # `_suppress_next_click` handles the SECOND release of a genuine
+        # double-click: mouseDoubleClickEvent() fires (and emits
+        # resetRequested) before that second release is delivered, so
+        # without this flag that release would schedule yet another
+        # pending click of its own, right after the reset.
+        if self._suppress_next_click:
+            self._suppress_next_click = False
+            return
+        index = self._bucket_index_for_x(end_x)
+        if index is None:
+            return
+        bucket = self._buckets[index]
+        self._cancel_pending_click()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: self.rangeSelected.emit(bucket.start, bucket.end))
+        timer.start(QApplication.doubleClickInterval())
+        self._pending_click_timer = timer
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._cancel_pending_click()
+        self._suppress_next_click = True
         self.resetRequested.emit()
+
+    def _cancel_pending_click(self) -> None:
+        if self._pending_click_timer is not None:
+            self._pending_click_timer.stop()
+            self._pending_click_timer = None
 
     def _show_hover_tooltip(self, event: QMouseEvent) -> None:
         index = self._bucket_index_for_x(event.position().x())

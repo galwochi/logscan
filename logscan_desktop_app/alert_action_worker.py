@@ -176,7 +176,21 @@ class AlertActionWorker(QThread):
     def run(self) -> None:  # noqa: D102 -- QThread override, no docstring needed
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False added 2026-08-24 (US-40 part 4). This
+            # worker opens a brand-new connection for exactly one
+            # Acknowledge/Resolve click, then closes it -- the same
+            # "opened-and-closed-every-UI-action" shape v4.9.68 already
+            # fixed for search_worker.py/context_lines_worker.py/
+            # distinct_sources_worker.py/ranked_issues_worker.py, just
+            # missed here at the time. Caught live in Gal's own
+            # logscan.log: a "connect: startup WAL checkpoint starting"
+            # line from this worker's connection landed at the same
+            # moment as add_records()'s own post-insert checkpoint,
+            # producing a real "WAL checkpoint busy on attempt N/10 --
+            # retrying" storm (7 attempts) that stretched one checkpoint
+            # from its usual 0.003-0.024s to 3.051s. See
+            # schema.connect()'s own docstring for the full mechanism.
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             detection_service = DetectionService(search_service)
             alert_service = AlertService(search_service, detection_service)
             _run_with_lock_retry(
@@ -248,7 +262,10 @@ class AlertRuleActionWorker(QThread):
     def run(self) -> None:  # noqa: D102 -- QThread override, no docstring needed
         search_service = None
         try:
-            search_service = SearchService(db_path=self._db_path)
+            # check_wal_bloat=False added 2026-08-24 -- same fix as
+            # AlertActionWorker.run() above, same reasoning (see that
+            # method's own comment for the live logscan.log evidence).
+            search_service = SearchService(db_path=self._db_path, check_wal_bloat=False)
             detection_service = DetectionService(search_service)
             alert_service = AlertService(search_service, detection_service)
             # 2026-08-20: same lock-retry treatment as AlertActionWorker

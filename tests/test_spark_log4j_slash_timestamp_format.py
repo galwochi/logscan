@@ -119,7 +119,18 @@ def test_spark_log_error_record_is_findable_via_severity_filter(qtbot, tmp_path)
     win._views["add-logs"].ingest_paths([str(path)])
     qtbot.waitUntil(lambda: win.search_service.count() == 5, timeout=15000)
 
-    assert explorer.results_table.rowCount() == 5
+    # US-77 (2026-09-02, per Gal's chosen "Exclude fallback rows from
+    # ranking" fix): Log Explorer's default (no-filter) view no longer
+    # shows timestamp_fallback rows -- the 2 SLF4J banner lines have no
+    # timestamp of their own (see
+    # test_spark_log_slf4j_banner_lines_stay_unrecognized_not_force_matched
+    # above), so only the 3 real, timestamped rows (2 INFO + 1 ERROR) show
+    # by default now, not all 5. All 5 are still stored (search_service.
+    # count() == 5, asserted above) and the 2 banner lines remain
+    # reachable via the "Inferred timestamp" tag checkbox, same as
+    # test_tag_checkbox_filters_to_inferred_timestamp_rows_only in
+    # test_explorer_filters.py.
+    assert explorer.results_table.rowCount() == 3
 
     for sev, checkbox in explorer._severity_checks.items():
         checkbox.setChecked(sev == "ERROR")

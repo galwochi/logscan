@@ -94,14 +94,28 @@ def test_ingest_file_survives_a_transient_readline_oserror(sample_log_file, monk
     # _vendored_ingestion/watcher.py). This test confirms the promise
     # actually holds at THIS level too -- the level AddLogsView/
     # IngestWorker actually call -- since that's the real path Gal hit.
+    # 2026-08-31 update: ingest_file() now opens `path` up to twice before
+    # ever reaching watcher.py -- once for the new binary-content sniff
+    # (_looks_like_binary_content(), a plain read(), never readline()),
+    # then again for the real watcher-based read -- so "only fails on the
+    # very first open()" (the original 2026-08-13 version of this test)
+    # no longer isolates the right call. `_raised` is now a SHARED flag
+    # across every wrapped file object for this path (closure, not
+    # per-instance), so it's specifically "the first real readline() call
+    # anywhere for this path" that flakes once -- exactly matching Gal's
+    # real bug (an OSError from f.readline() itself, not from open()) --
+    # regardless of how many times the path gets opened first. The sniff's
+    # own plain read() is untouched either way (only readline() is
+    # overridden), so it can never itself trigger or consume the flake.
+    raised = {"done": False}
+
     class _FlakyOnceFile:
         def __init__(self, real):
             self._real = real
-            self._raised = False
 
         def readline(self, *args, **kwargs):
-            if not self._raised:
-                self._raised = True
+            if not raised["done"]:
+                raised["done"] = True
                 raise OSError(22, "Invalid argument")
             return self._real.readline(*args, **kwargs)
 
@@ -109,12 +123,10 @@ def test_ingest_file_survives_a_transient_readline_oserror(sample_log_file, monk
             return getattr(self._real, name)
 
     real_open = open
-    already_wrapped = {"done": False}
 
     def flaky_open(path, *args, **kwargs):
         f = real_open(path, *args, **kwargs)
-        if str(path) == str(sample_log_file) and not already_wrapped["done"]:
-            already_wrapped["done"] = True
+        if str(path) == str(sample_log_file) and not raised["done"]:
             return _FlakyOnceFile(f)
         return f
 

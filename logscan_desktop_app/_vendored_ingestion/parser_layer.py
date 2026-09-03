@@ -98,11 +98,131 @@ _CONTINUATION_PATTERNS = [
     # row whose detail panel contained real Tomcat/Catalina stack frames.
     re.compile(r'^Serialization trace:\s*$'),               # Kryo's own fixed block header
     re.compile(r'^[\w$]+\s+\([\w.$]+\)\s*$'),                # Kryo's own "fieldName (fully.Qualified.ClassName)" trace lines
+    # Added 2026-08-26 (US-60, real bug: Gal's screenshot showed
+    # `container_1445182159119_0018_02_000001.log` rows with
+    # severity=UNKNOWN and messages "Container killed on request. Exit
+    # code is 137" / "Container exited with a non-zero exit code 137").
+    # Gal uploaded a real, complete Hadoop.zip (978 real container_*.log
+    # files across 55 real applications, 49MB, 183,274 total records) --
+    # confirmed this is the SAME bug class as the Kryo fix above, not a
+    # missing LOG_FORMATS pattern: 98.7% of every file already parses
+    # correctly via the existing `log4j_style_level_bracket_thread`
+    # pattern (shipped in v4.9.23). The real gap is exactly these two
+    # lines, which are the multi-line BODY of a real log4j header line
+    # already parsed correctly on its own, e.g.:
+    #     2015-10-18 18:03:56,096 INFO [AsyncDispatcher event handler] org.apache.hadoop.mapreduce.v2.app.job.impl.TaskAttemptImpl: Diagnostics report from attempt_1445144423722_0022_m_000003_0: Container killed by the ApplicationMaster.
+    #     Container killed on request. Exit code is 137
+    #     Container exited with a non-zero exit code 137
+    # Neither continuation line has any leading whitespace and neither
+    # matched any pattern above, so each became its own standalone
+    # "unrecognized"/UNKNOWN record instead of folding into the real
+    # (already correctly-parsed) INFO/WARN diagnostics line above it --
+    # fragmenting one real log entry into three, and hiding the real
+    # exit-code detail inside two bogus records. Verified across the
+    # complete real zip: this exact pair (716 lines each, always
+    # together, always immediately following a "Diagnostics report from
+    # attempt_...: Container killed by the ApplicationMaster." line)
+    # accounts for the overwhelming majority of this file set's 2,377
+    # unrecognized records (1.30% of 183,274 total). The exit code is a
+    # real variable field (only 137 -- SIGKILL -- observed in this real
+    # dataset, but the shape clearly isn't fixed to that one value), so
+    # both patterns generalize on `\d+` rather than hardcoding 137.
+    re.compile(r'^Container killed on request\.\s*Exit code is \d+\s*$'),
+    re.compile(r'^Container exited with a non-zero exit code \d+\s*$'),
+    # Same investigation, a second, much smaller (~50 records total
+    # across the same real zip) real continuation gap found in the same
+    # file family: a JVM jstack-style thread dump, e.g.:
+    #     2015-10-18 18:05:50,587 INFO [communication thread] org.apache.hadoop.mapred.Task: Process Thread Dump: Communication exception
+    #     12 active threads
+    #     Thread 21 (SpillThread):
+    #       State: WAITING
+    #       ...
+    #     Thread 20 (org.apache.hadoop.hdfs.PeerCache@60ec1f20):
+    #       State: TIMED_WAITING
+    #       ...
+    # Every indented line under a `Thread N (...):` block ("  State:",
+    # "  Stack:", indented frames) already correctly continues via the
+    # generic leading-whitespace pattern above -- only the two UNindented
+    # header lines ("N active threads" and each "Thread N (name):" line)
+    # didn't match anything, splitting one real Process-Thread-Dump log
+    # entry into several bogus unrecognized fragments, same mechanism as
+    # the Container-killed pair above.
+    re.compile(r'^\d+ active threads\s*$'),
+    re.compile(r'^Thread \d+ \(.*\):\s*$'),
+    # Added 2026-08-31 (US-69 follow-up, "HDFS V2 sample" Gal pasted
+    # while asking for datanode_mesos severity support): the classic
+    # Hadoop daemon startup banner every Hadoop process
+    # (StringUtils.startupShutdownMessage()) logs on launch, e.g.:
+    #     2015-12-03 14:37:47,611 INFO ...DataNode: STARTUP_MSG:
+    #     /************************************************************
+    #     STARTUP_MSG: Starting DataNode
+    #     STARTUP_MSG:   host = mesos-master-1/10.10.34.11
+    #     STARTUP_MSG:   args = []
+    #     ...
+    #     ************************************************************/
+    # None of the body lines have any leading whitespace and none
+    # matched any pattern above, so each was becoming its own
+    # standalone "unrecognized"/UNKNOWN record instead of folding into
+    # the real "STARTUP_MSG:" header line above it -- same fragmenting
+    # bug class as the Kryo/Container-killed/Thread-dump fixes above,
+    # confirmed directly against Gal's own real pasted excerpt (ran it
+    # through ingest_file() before writing this fix). Not DataNode-
+    # specific -- every Hadoop daemon (NameNode, ResourceManager,
+    # NodeManager, ...) logs this exact same banner shape on startup,
+    # so this is a generically useful fix, not narrowly scoped to one
+    # deployment.
+    re.compile(r'^/\*+\s*$'),                               # banner opening delimiter "/************.../"
+    re.compile(r'^\*+/\s*$'),                                # banner closing delimiter "************/"
+    re.compile(r'^STARTUP_MSG:'),                             # banner body lines ("STARTUP_MSG:   host = ...")
 ]
 
 
 def _looks_like_continuation(text: str) -> bool:
     return any(p.match(text) for p in _CONTINUATION_PATTERNS)
+
+
+# Added 2026-09-02 (US-76, real evidence: 3 uploaded Snort alert.full
+# files, 337,717 total real lines / 44,735 real alert blocks -- see
+# _vendored_parsers.py's "snort_alert_full_header" comment for the full
+# background, including the ".pcap"-extension false alarm this dataset
+# already triggered once before during US-56).
+#
+# Deliberately a SEPARATE, narrowly-scoped pattern list rather than
+# adding these shapes to the generic _CONTINUATION_PATTERNS above: every
+# pattern above is a stack-trace/banner shape that's safe to recognize
+# globally, on any open record. These Snort detail-line shapes are not --
+# e.g. a bare "192.168.1.1:80 -> 10.0.0.1:443" nested-address line or a
+# "Len: 325" line could plausibly appear as genuine unrelated content
+# inside some other format's continuation text, so they're only checked
+# while a "snort_alert_full_header" record is actually open (see feed()
+# below), the same "scoped override, not a global relaxation" reasoning
+# already used for skybox_trace just below.
+#
+# Each pattern here corresponds to one confirmed real line shape from the
+# complete uploaded evidence, in the order they typically appear within
+# one alert block:
+_SNORT_ALERT_FULL_CONTINUATION_PATTERNS = [
+    re.compile(r"^\[Classification: [^\]]*\] \[Priority: \d+\] *$"),        # "[Classification: ...] [Priority: N]"
+    re.compile(r"^\d{2}/\d{2}-\d{2}:\d{2}:\d{2}\.\d+ \S+ -> \S+ *$"),        # "MM/DD-HH:MM:SS.ffffff src -> dst"
+    re.compile(r"^[A-Za-z0-9_-]+ TTL:\d+ TOS:0x[0-9A-Fa-f]+ ID:\d+ IpLen:\d+ DgmLen:\d+.*$"),  # protocol header, e.g. "TCP TTL:64 TOS:0x0 ID:1 IpLen:20 DgmLen:60 DF"
+    re.compile(r"^\S+ Seq: 0x[0-9A-Fa-f]+  Ack: 0x[0-9A-Fa-f]+  Win: 0x[0-9A-Fa-f]+  TcpLen: \d+.*$"),  # full TCP flags/Seq/Ack/Win line
+    re.compile(r"^Seq: 0x[0-9A-Fa-f]+\s*$"),                                 # truncated TCP flags line (only Seq captured -- seen inside "ORIGINAL DATAGRAM DUMP" sections where the dump is cut short)
+    re.compile(r"^Type:\d+  Code:\d+.*$"),                                  # ICMP "Type:N  Code:N  <description>" line
+    re.compile(r"^Type: \d+  Code: \d+  Csum: \d+  Id: \d+  SeqNo: \d+\s*$"),  # alternate ICMP echo-request/reply detail line (space after colon, different field set)
+    re.compile(r"^Orig: \d+ Rtime: \d+  Ttime: \d+\s*$"),                    # ICMP timestamp-reply detail line
+    re.compile(r"^TCP Options.*$"),                                         # "TCP Options (N) => MSS: ... SackOK ..."
+    re.compile(r"^\*\* ORIGINAL DATAGRAM DUMP:\s*$"),                       # nested payload-echo section opening marker
+    re.compile(r"^\*\* END OF DUMP\s*$"),                                   # nested payload-echo section closing marker
+    re.compile(r"^\S+ -> \S+\s*$"),                                         # nested src->dst address line inside a DATAGRAM DUMP section (no timestamp prefix, unlike the top-level one above)
+    re.compile(r"^Len: \d+  Csum: \d+\s*$"),                                # "Len: N  Csum: N"
+    re.compile(r"^Len: \d+\s*$"),                                           # "Len: N" alone (no Csum)
+    re.compile(r"^\(\d+ more bytes of original packet\)\s*$"),              # dump truncation trailer, e.g. "(300 more bytes of original packet)"
+    re.compile(r"^\[Xref => .*\]\s*$"),                                     # one or more "[Xref => url]" reference lines, sometimes concatenated on one physical line with no separator
+]
+
+
+def _looks_like_snort_alert_full_continuation(text: str) -> bool:
+    return any(p.match(text) for p in _SNORT_ALERT_FULL_CONTINUATION_PATTERNS)
 
 
 def _match_format(text: str) -> Optional[tuple]:
@@ -157,7 +277,12 @@ class ParserLayer:
             return completed
 
         if self._open_record is not None and (
-            _looks_like_continuation(text) or self._open_record.format == "skybox_trace"
+            _looks_like_continuation(text)
+            or self._open_record.format == "skybox_trace"
+            or (
+                self._open_record.format == "snort_alert_full_header"
+                and _looks_like_snort_alert_full_continuation(text)
+            )
         ):
             # 2026-08-21 (per Gal, real evidence: debug.log): a skybox_trace
             # header line's OWN message can legitimately continue onto

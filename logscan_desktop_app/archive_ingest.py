@@ -107,6 +107,47 @@ def _rewrite_records_for_member(records: List[NormalizedLogRecord], archive_path
         record.source = stable_source
 
 
+def _rewrite_reference_file_sources_for_member(
+    reference_file_sources: List[str], archive_path: str, member_name: str
+) -> List[str]:
+    """2026-08-31 fix: the streaming path's `reference_file_sources` list
+    is a SEPARATE value from `records` -- populated inside
+    ingest_pipeline._ingest_file_streaming() from `first_source`, which is
+    captured from the first record's `.source` field BEFORE
+    member_on_chunk()'s per-chunk `_rewrite_records_for_member()` call
+    ever runs (a plain string assignment, so mutating a later record's
+    `.source` in place can never retroactively change it). It was never
+    corrected the way `records`' own `.source` is, so it always held the
+    ephemeral temp-extraction path (e.g. a random `/tmp/...` name) instead
+    of the real, stable `<archive_path>/<member_name>` identity.
+
+    Real-world effect (root-caused from Gal's own real logscan.log, US-25
+    reference-file tagging on an archive-extracted member -- e.g.
+    `README.md` inside a real .zip): SearchService.retag_source_as_
+    reference_file(source) is later called with THIS list's entries, but
+    every real database row for that member was stored under the stable
+    `<archive_path>/<member_name>` source (via `_rewrite_records_for_member`
+    on the records themselves) -- a source-name mismatch, so the retag
+    query always matched 0 rows and the member was silently never tagged
+    `reference_file`, staying shown as UNKNOWN severity forever even
+    though it's a genuine 100%-unrecognized non-log file, same class of
+    file US-25 already handles correctly for a plain (non-archived) file.
+
+    Fix mirrors `_rewrite_records_for_member` exactly, just for this
+    separate list: `reference_file_sources` only ever holds 0 or 1 entry
+    per member (see ingest_pipeline.py's own `if total_count > 0 and
+    unrecognized_count == total_count and first_source is not None`
+    guard) representing "this one member's file was entirely
+    unrecognized" -- so every entry present is rewritten to the same
+    stable identity used for that member's real stored rows, not
+    string-matched against the old ephemeral value (which was never
+    exposed to a caller anyway)."""
+    if not reference_file_sources:
+        return []
+    stable_source = f"{archive_path}/{member_name}"
+    return [stable_source for _ in reference_file_sources]
+
+
 def _iter_zip_members(path: str):
     with zipfile.ZipFile(path) as zf:
         for info in zf.infolist():
@@ -362,7 +403,11 @@ def ingest_archive(
                 _rewrite_records_for_member(member_result.records, path, member_name)
                 all_records.extend(member_result.records)
             else:
-                reference_file_sources.extend(member_result.reference_file_sources)
+                reference_file_sources.extend(
+                    _rewrite_reference_file_sources_for_member(
+                        member_result.reference_file_sources, path, member_name
+                    )
+                )
             total_count += member_result.total_count
             for sev, n in member_result.severity_counts.items():
                 severity_counts[sev] = severity_counts.get(sev, 0) + n

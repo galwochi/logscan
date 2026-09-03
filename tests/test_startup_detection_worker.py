@@ -20,6 +20,7 @@ Run with: python -m pytest tests/test_startup_detection_worker.py -v
 
 from datetime import datetime, timedelta
 
+from logscan_desktop_app import detection_service
 from logscan_desktop_app._vendored_storage import schema
 from logscan_desktop_app.alert_service import AlertService
 from logscan_desktop_app.detection_service import DetectionService
@@ -33,6 +34,31 @@ from logscan_desktop_app.views.explorer_view import ExplorerView
 from logscan_desktop_app.views.issues_view import IssuesView
 
 BASE = datetime(2026, 8, 11, 9, 0, 0)
+
+_WAIT_TIMEOUT_MS = 15000
+
+
+def _wait_for_issues_rebuild(qtbot, view, timeout=_WAIT_TIMEOUT_MS):
+    """US-84 (2026-09-03): IssuesView._rebuild() is now genuinely async
+    against a real (non-":memory:") db_path -- it starts a
+    RankedIssuesWorker and returns immediately, same conversion/reasoning
+    as AlertsView's own `_wait_for_rebuild()` (test_alerts_view.py) and
+    ExplorerView's `_wait_for_search()` (test_explorer_filters.py). Any
+    test that calls `view._rebuild()` directly against a real db_path and
+    then reads `view.issues_list`/`view.current_count` needs this wait
+    first."""
+    qtbot.waitUntil(lambda: not view._rebuilding, timeout=timeout)
+
+
+def _wait_for_dashboard_rebuild(qtbot, view, timeout=_WAIT_TIMEOUT_MS):
+    """US-84 part 2 (2026-09-03): same reasoning as
+    `_wait_for_issues_rebuild()` above, but for DashboardView -- its own
+    `_rebuild()` is now genuinely async against a real (non-":memory:")
+    db_path too (it starts a DashboardRebuildWorker and returns
+    immediately). Any test that constructs/rebuilds a DashboardView
+    against a real db_path and then reads its widgets (e.g.
+    `top_sources_list`) needs this wait first."""
+    qtbot.waitUntil(lambda: not view._rebuilding, timeout=timeout)
 
 
 def _log_line(dt, severity, message):
@@ -135,6 +161,39 @@ def test_worker_builds_the_timestamp_index(qtbot, tmp_path):
     check_conn.close()
 
 
+def test_worker_builds_the_context_lines_index(qtbot, tmp_path):
+    """2026-08-29 (AC per Gal, live logscan.log: a still-running import's
+    own WAL checkpoint stalled 43.668s, timed almost exactly against
+    idx_log_records_source_line being built lazily -- for the first time
+    ever, on the first row click -- for 51.179s): the worker's own run()
+    must now build idx_log_records_source_line too, exactly like it
+    already does for idx_log_records_timestamp above -- see
+    ensure_context_lines_index()'s docstring for the full root cause this
+    fixes. Checked directly against the on-disk database via a fresh
+    connection, the same way a NEXT app launch would see it."""
+    db_path = str(tmp_path / "worker_context_lines_index.db")
+    seed_service = SearchService(db_path=db_path)
+    seed_service.add_records(ingest_file(_write_error_log(tmp_path)).records)
+    seed_service.close()
+
+    check_conn = schema.connect(db_path)
+    assert check_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_log_records_source_line'"
+    ).fetchone() is None
+    check_conn.close()
+
+    worker = StartupDetectionWorker(db_path)
+    with qtbot.waitSignal(worker.finished_ok, timeout=5000):
+        worker.start()
+    worker.wait(5000)
+
+    check_conn = schema.connect(db_path)
+    assert check_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_log_records_source_line'"
+    ).fetchone() is not None, "StartupDetectionWorker.run() should have built idx_log_records_source_line"
+    check_conn.close()
+
+
 def test_worker_runs_off_the_main_thread(qtbot, tmp_path):
     """Confirms this is genuinely a background computation, not just an
     indirection that still runs synchronously on the calling thread --
@@ -203,10 +262,15 @@ def test_issues_view_uses_seeded_result_without_calling_the_service(qtbot, tmp_p
     assert view._seed_ranked is None, "the seed should be consumed (cleared) after its one use"
 
 
-def test_issues_view_calls_the_service_normally_on_the_next_rebuild(qtbot, tmp_path):
+def test_issues_view_calls_the_service_normally_on_the_next_rebuild(qtbot, tmp_path, monkeypatch):
     """The seed must only ever short-circuit the FIRST render -- every
     later rebuild (e.g. after another file is ingested) must go back to
     calling the real service, or Issues would show stale data forever."""
+    # US-84 part 3 (2026-09-03): zero out the shared detection cache's
+    # count tolerance -- this test's whole point is that ONE more real
+    # file's data reaches Issues on the next rebuild, which a "close
+    # enough" cache reuse over a couple of records would otherwise mask.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
     db_path = str(tmp_path / "issues_seed_rebuild.db")
     service = SearchService(db_path=db_path)
     service.add_records(ingest_file(_write_error_log(tmp_path, n_errors=2)).records)
@@ -237,6 +301,7 @@ def test_issues_view_calls_the_service_normally_on_the_next_rebuild(qtbot, tmp_p
     )
     service.add_records(ingest_file(str(second_log)).records)
     view._rebuild()
+    _wait_for_issues_rebuild(qtbot, view)
     assert view.issues_list.count() == 2
 
 
@@ -374,5 +439,10 @@ def test_main_window_falls_back_to_synchronous_construction_on_worker_error(qtbo
     assert isinstance(win._views["dashboard"], DashboardView)
     assert isinstance(win._views["issues"], IssuesView)
     assert isinstance(win._views["alerts"], AlertsView)
+    # US-84 part 2 (2026-09-03): both views' fallback construction here is
+    # unseeded against a real db_path, so their first _rebuild() is now
+    # genuinely async -- wait for each before reading its widgets.
+    _wait_for_issues_rebuild(qtbot, win._views["issues"])
+    _wait_for_dashboard_rebuild(qtbot, win._views["dashboard"])
     assert win._views["issues"].issues_list.count() == 1
     assert win._views["dashboard"].top_sources_list.count() == 1
