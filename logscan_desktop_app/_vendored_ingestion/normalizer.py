@@ -171,6 +171,7 @@ _TIMESTAMP_FORMATS = [
     "%y%m%d %H%M%S",              # hdfs_datanode_namenode_log (US-61): 081109 203518 (no separators within each half)
     "%a %b %d %H:%M:%S %Y",       # apache_error_log (US-67): Thu Jun 09 06:07:04 2005 -- no timezone token, unlike unix_date_message
     "%Y-%m-%dT%H:%M:%S.%f%z",     # honeypot_* formats (US-82): 2014-09-27T05:04:46.363+0000 -- ISO8601 with millis + a numeric (non-colon) UTC offset, unlike lsp_log/pycharm_bracket_iso above (those are always Z/no-offset)
+    "%Y%m%d-%H:%M:%S:%f",         # healthapp_step_log_row (US-88): 20171223-22:15:29:606 -- date and time glued directly to a single "-" with no space; H/M/S not always zero-padded in the real file (e.g. "0:0:0"), which %H/%M/%S already tolerate. Deliberately only added for the WELL-FORMED 8-digit-date case -- parsers.py's own healthapp_step_log_row regex captures a genuinely truncated 6-digit-date variant into a separate `malformed_timestamp` group (not `timestamp`) specifically so it never reaches this format string, since %Y%m%d would otherwise happily (mis)parse a 6-digit run into a plausible-looking but fabricated date.
 ]
 
 
@@ -394,6 +395,21 @@ def _hp_iso_ms_offset(m):  # 13: %Y-%m-%dT%H:%M:%S.%f%z
         return None
 
 
+def _hp_healthapp(m):  # 14: %Y%m%d-%H:%M:%S:%f
+    # healthapp_step_log_row (US-88): 20171223-22:15:29:606 -- date and
+    # time glued directly together with a single "-", H/M/S not always
+    # zero-padded in the real file (e.g. "0:0:0"). Only reached for the
+    # well-formed 8-digit-date case -- parsers.py's own regex keeps the
+    # genuinely truncated 6-digit-date variant out of the `timestamp`
+    # group entirely (see that format's own comment), so this hand-parser
+    # never needs to guard against a short/ambiguous year here.
+    y, mo, d, h, mi, s, f = m.groups()
+    try:
+        return datetime(int(y), int(mo), int(d), int(h), int(mi), int(s), _frac_to_microsecond(f), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 # One (compiled regex, hand-parser) pair per _TIMESTAMP_FORMATS entry
 # above, same order/index -- `\s+` in place of each format's literal
 # space so embedded multi-space runs (e.g. a ctime-style single-digit day
@@ -414,6 +430,7 @@ _TIMESTAMP_FAST_PARSERS = [
     (re.compile(r"^(\d{2})(\d{2})(\d{2})\s+(\d{2})(\d{2})(\d{2})$"), _hp_hdfs),
     (re.compile(r"^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})$"), _hp_apache_error_log),
     (re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{1,6})([+-])(\d{2})(\d{2})$"), _hp_iso_ms_offset),
+    (re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{1,2}):(\d{1,2}):(\d{1,2}):(\d{1,6})$"), _hp_healthapp),
 ]
 
 
@@ -1234,6 +1251,98 @@ class Normalizer:
                 f"Dionaea captured malware binary: {header.get('byte_count')} bytes "
                 f"(hex preview: {header.get('preview')}...)"
             )
+
+        if record.format == "authentication_log_csv_row":
+            # authentication_log_csv_row (parsers.py, US-85): no free-text
+            # message field at all -- same "no message field" situation as
+            # hdfs_block_anomaly_label/squid_native_access_log above. A
+            # lossless, mechanical recombination of the three real fields
+            # _match_format() already captured (username, auth method,
+            # status), so all three stay visible and full-text-searchable
+            # in the Message column rather than only the raw CSV line.
+            #
+            # Deliberately NOT phrased as "... via Password: Failure" --
+            # that would read as a literal `password: <value>` key/value
+            # pair and get caught by `_redact()`'s own "password" rule
+            # (`\bpassword\b\s*[:=]\s*\S+`) even though "Password" here
+            # names the authentication METHOD, not an actual credential.
+            # Confirmed directly (a first draft of this message did get
+            # silently redacted to "Password=***REDACTED***"). The `->`
+            # phrasing keeps every field visible while never placing a
+            # `:`/`=` right after the word "Password".
+            raw_message = (
+                f"{header.get('username')} authentication via "
+                f"{header.get('auth_method')} -> {header.get('status')}"
+            )
+
+        if record.format == "bgl_ras_log_row":
+            # bgl_ras_log_row (parsers.py, US-86): unlike
+            # hdfs_block_anomaly_label/authentication_log_csv_row above,
+            # this format DOES have a real free-text `message` group
+            # (the default `raw_message = header.get("message")` at the
+            # top of this function already picks it up) -- but the real
+            # `label` field (BGL's own alert-category code, e.g.
+            # "R_DDR_EXC"/"APPREAD") would otherwise silently disappear
+            # from the visible Message column for the 2,613 real alert
+            # lines that have one (confirmed against the complete real
+            # 100,000-line file), same "don't lose real captured
+            # information from the visible message" precedent as
+            # apache_error_log's `[client <ip>]` recombination. The
+            # ordinary case ("-" label, 97,387 of 100,000 real lines)
+            # is left completely unchanged -- "-" isn't a real alert
+            # code, just BGL's own placeholder for "no alert".
+            label = header.get("label")
+            if label and label != "-":
+                raw_message = f"[{label}] {header.get('message')}"
+
+        if record.format == "proxifier_process_event":
+            # proxifier_process_event (parsers.py, US-87): 3 mutually
+            # exclusive real detail groups (`close_detail`/
+            # `proxy_detail`/`error_detail`, exactly one populated per
+            # line, confirmed against the complete real 21,320-line
+            # file) -- no single free-text `message` group exists, so a
+            # clean, readable recombination keeping the real
+            # process/endpoint context is built here, matching this
+            # project's established pattern for structured formats with
+            # no plain message group.
+            process = header.get("process")
+            endpoint = header.get("endpoint")
+            if header.get("close_detail") is not None:
+                raw_message = f"{process} - {endpoint} closed ({header.get('close_detail')})"
+            elif header.get("proxy_detail") is not None:
+                raw_message = f"{process} - {endpoint} opened via proxy {header.get('proxy_detail')}"
+            elif header.get("error_detail") is not None:
+                raw_message = f"{process} - {endpoint} error: {header.get('error_detail')}"
+
+        if record.format == "healthapp_step_log_row":
+            # healthapp_step_log_row (parsers.py, US-88): the default
+            # `raw_message = header.get("message")` assignment above
+            # already picks up the real free-text message field
+            # correctly -- no recombination needed here. This block
+            # exists only so the component name stays visible/searchable
+            # too (otherwise it would be silently dropped from the
+            # Message column, same "don't lose real captured
+            # information" precedent as apache_error_log/bgl_ras_log_row
+            # above), prefixed the same way bgl_ras_log_row prefixes its
+            # own alert label.
+            component = header.get("component")
+            if component:
+                raw_message = f"[{component}] {header.get('message')}"
+
+        if record.format == "proxifier_status_line" and header.get("message") is None:
+            # proxifier_status_line (parsers.py, US-87): the
+            # "(Automatic DNS mode detection) ..." branch has no
+            # `level`/`message` group (only `dns_message`) -- the
+            # "Warning : .../Error : ..." branch already gets picked up
+            # by the default `raw_message = header.get("message")`
+            # assignment above. Checking `header.get("message") is None`
+            # rather than `not raw_message` is deliberate: by this point
+            # `raw_message` already fell back to the raw line (line ~794
+            # above, which runs before every per-format override in this
+            # function), so it's never falsy here -- the real signal that
+            # this is the DNS-mode branch is the absence of the
+            # `message` group itself, not an empty raw_message.
+            raw_message = header.get("dns_message")
 
         stack_trace = record.continuation_text
 
@@ -2276,6 +2385,105 @@ class Normalizer:
             # instead of the bottom given how significant an actual
             # malware-binary capture is.
             severity = Severity.ERROR
+
+        if severity is Severity.UNKNOWN and record.format == "authentication_log_csv_row":
+            # authentication_log_csv_row (parsers.py, US-85): no `level`
+            # group -- this format has no severity word at all -- but
+            # `status` is a real, mechanically-extractable, closed
+            # 2-value enum (Success/Failure), confirmed against the
+            # complete real 50-row uploaded file, same "safely inferable
+            # from the format alone" reasoning as
+            # hdfs_block_anomaly_label's `label` field /
+            # honeypot_dionaea_connection's `conn_type` field above.
+            # "Failure" -> WARN (a real failed authentication attempt is
+            # worth a Devs/CS's attention -- could be a mistyped
+            # password or a genuine brute-force/credential-stuffing
+            # attempt, but this file alone can't distinguish the two, so
+            # WARN rather than ERROR avoids overstating what one row can
+            # actually prove); "Success" -> INFO (the expected, healthy
+            # case). An unrecognized/malformed status value (defensive --
+            # none observed in the real file; the regex itself only ever
+            # captures "Success" or "Failure") is left honestly UNKNOWN
+            # rather than guessed at.
+            status = (header.get("status") or "").strip()
+            if status == "Failure":
+                severity = Severity.WARN
+            elif status == "Success":
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "proxifier_process_event":
+            # proxifier_process_event (parsers.py, US-87): no `level`
+            # group -- but the line itself already distinguishes an
+            # `error_detail` branch from the ordinary `close_detail`/
+            # `proxy_detail` branches, and Proxifier's own log literally
+            # labels those lines "error" -- not a guess, the app's own
+            # word. `close`/`open through proxy` lines are the expected,
+            # healthy connection lifecycle (bucketed INFO); an
+            # `error_detail` line (881 of 21,320 real lines) means the
+            # connection genuinely failed (proxy closed unexpectedly, a
+            # non-2xx status code, a canceled request) -- bucketed ERROR,
+            # same severity a self-labeled "error" word already gets via
+            # `_normalize_severity()` for every other format in this
+            # project.
+            if header.get("error_detail") is not None:
+                severity = Severity.ERROR
+            else:
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "healthapp_step_log_row":
+            # healthapp_step_log_row (parsers.py, US-88): no `level`
+            # group -- this format has no severity field at all -- but 7
+            # real, closed, DETERMINISTIC message templates (not
+            # arbitrary free-text keyword matching) account for every
+            # real fail/error-flavored line in the complete 253,395-line
+            # file (1,704 lines total, confirmed by normalizing every
+            # digit run in every message and counting distinct
+            # templates -- 0 templates beyond these 7 contain
+            # "error"/"fail" anywhere): "sendSyncFailedBroadcast" (792),
+            # "saveOneDetailData fail" (288, from
+            # HiH_HiHealthDataInsertStore's saveHealthDetailData()),
+            # "bulkSaveDetailHiHealthData fail" (212, from
+            # HiH_HiHealthBinder's insertHiHealthData()),
+            # "uploadStaticsToDB failed" (212, from Step_LSC),
+            # "FAILED_SCREEN_OFF block report" (185, from
+            # Step_ReportController), "FAILED_ERROR_DATA" (10, same
+            # component), "compareMidWareCacheAndLocalCache onFailed" (5,
+            # from Step_LSC). Every other real message (251,691 of
+            # 253,395, 99.3%) is ordinary app-internal event logging
+            # (step counts, calorie/altitude calculations, broadcast
+            # receipt, etc.) with no failure signal at all -- bucketed
+            # INFO. Matched on the message BEFORE this format's own
+            # `[component] ` prefix was added above, so the prefix itself
+            # can never accidentally trigger a match.
+            message_before_prefix = header.get("message") or ""
+            if any(
+                template in message_before_prefix
+                for template in (
+                    "sendSyncFailedBroadcast",
+                    "saveOneDetailData fail",
+                    "bulkSaveDetailHiHealthData fail",
+                    "uploadStaticsToDB failed",
+                    "FAILED_SCREEN_OFF block report",
+                    "FAILED_ERROR_DATA",
+                    "compareMidWareCacheAndLocalCache onFailed",
+                )
+            ):
+                severity = Severity.WARN
+            else:
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "proxifier_status_line":
+            # proxifier_status_line (parsers.py, US-87): only reached for
+            # the "(Automatic DNS mode detection) ..." branch -- the
+            # "Warning : .../Error : ..." branch already resolved via
+            # the generic `_normalize_severity(header.get("level"))` call
+            # above (both words are already in `_SEVERITY_ALIASES`). A
+            # DNS-mode toggle notice is a real, expected status change,
+            # not an error condition -- unconditionally INFO, same
+            # "safely inferable from the format alone" reasoning as
+            # zeek_loaded_scripts_data_row's own unconditional INFO
+            # fallback above.
+            severity = Severity.INFO
 
         tags: List[str] = []
         if _is_own_log_source(event.file_path or ""):

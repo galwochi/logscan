@@ -228,6 +228,7 @@ def test_no_two_named_formats_match_the_same_real_example():
         "081109 203518",
         "Thu Jun 09 06:07:04 2005",
         "2014-09-27T05:04:46.363+0000",
+        "20171223-22:15:29:606",
     ]
     assert len(examples) == len(normalizer._TIMESTAMP_FORMATS)
 

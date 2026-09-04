@@ -2442,6 +2442,269 @@ LOG_FORMATS.extend([
         r"preview=(?P<preview>\S+)$")),
 ])
 
+# authentication_log_csv_row -- US-85 (2026-09-04). Gal uploaded
+# `Authentication_Logs_logs.csv` alongside 9 other CSV files and 2 real
+# Log Explorer screenshots of v4.9.133 showing every one of its rows
+# landing with Severity: N/A, then directly: "Please open US to add
+# support for parsing authentication logs."
+#
+# Real evidence, confirmed against the COMPLETE real uploaded file (50
+# data rows, 1 header row -- not a sample): every single data row matches
+#   ^<timestamp>,<username>,(Password|SSH Key|Two-Factor),(Success|Failure)$
+# with 0 exceptions (only the literal header line, `Timestamp,Username,
+# AuthenticationMethod,Status`, fails to match -- expected, it's the
+# header, not a data row). `AuthenticationMethod` is a real, closed
+# 3-value enum (Password/SSH Key/Two-Factor -- no 4th value anywhere in
+# the file); `Status` is a real, closed 2-value enum (Success/Failure --
+# no 3rd value anywhere). `Username` is a plain `UserN` token (User1
+# through User10 observed, 10 distinct values), never containing a comma,
+# so `[^,]+` safely captures it without needing quoted-CSV handling.
+# Timestamp is plain `YYYY-MM-DD HH:MM:SS` (e.g. `2023-11-24 17:49:23`),
+# already one of the formats `_parse_timestamp()`/`_TIMESTAMP_FORMATS`
+# parses -- no new timestamp format needed.
+#
+# Same "structured CSV row, not a `Vendor,<message>` bundle" shape as
+# US-69's `hdfs_block_anomaly_label` (`BlockId,Label`) above: this file's
+# header has 4 columns, not the 2-column `vendor`/`message` shape
+# `csv_bundle_ingest.py`'s `_bundle_rows()` requires, so it already falls
+# straight through to ordinary per-line ingestion (confirmed: no changes
+# needed to `csv_bundle_ingest.py` or `ingest_pipeline.py`'s dispatch
+# order for this fix) -- this regex is what gives that per-line path a
+# real pattern to match instead of leaving every row as `unrecognized`.
+# The literal CSV header row (1 line out of 51) still doesn't match and
+# remains its own standalone `unrecognized` record, same as
+# `hdfs_block_anomaly_label`'s own header-row handling.
+#
+# No free-text message field exists in this format at all -- see
+# normalizer.py's format-scoped fallback (search for "US-85") for how the
+# Message column is rebuilt from these captured fields, and for the real
+# Success/Failure -> severity mapping and its reasoning.
+LOG_FORMATS.extend([
+    ("authentication_log_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<username>[^,]+),"
+        r"(?P<auth_method>Password|SSH Key|Two-Factor),"
+        r"(?P<status>Success|Failure)\s*$")),
+])
+
+# bgl_ras_log_row -- US-86 (2026-09-04). Gal uploaded `bgl2_100k.txt`
+# (alongside 3 other files -- see below) and a Log Explorer screenshot of
+# v4.9.133 showing every one of its rows landing at Severity: UNKNOWN,
+# then directly: "Please open new US to add support in parsing of bgl
+# log files."
+#
+# `bgl2_100k.txt` is a real 100,000-line excerpt from the public BGL
+# (IBM BlueGene/L supercomputer RAS log) dataset, same LogHub family as
+# this project's already-supported HDFS/Hadoop-YARN formats. Confirmed
+# against the COMPLETE real file (100,000 lines, not a sample): every
+# single line matches, 0 exceptions --
+#   <label> <epoch_ts> <date> <node> <full_ts> <node_repeat> <type> <component> <level> <content>
+# e.g. (a normal line, "-" label):
+#   - 1117838570 2005.06.03 R02-M1-N0-C:J12-U11 2005-06-03-15.42.50.363779 R02-M1-N0-C:J12-U11 RAS KERNEL INFO instruction cache parity error corrected
+# and (a real alert line, non-"-" label):
+#   R_DDR_EXC 1117840321 2005.06.03 R16-M1-N2-C:J17-U01 2005-06-03-16.12.01.215908 R16-M1-N2-C:J17-U01 RAS KERNEL INFO ddr: excessive soft failures, consider replacing the card
+#
+# `label` is "-" for the ordinary case (97,387 of 100,000 real lines) or
+# one of 5 real alert codes for the rest (2,613 lines: APPREAD 2,040 /
+# KERNDTLB 477 / KERNRTSP 91 / R_DDR_EXC 4 / KERNMC 1) -- captured
+# generically (`\S+`), not enumerated, since the full public BGL dataset
+# is documented to have more alert codes than this 100k-line excerpt
+# happens to contain and this format should recognize any of them, not
+# just the 5 observed here.
+#
+# `level` -- the field this format actually needed severity support for
+# -- is a real, pre-existing severity WORD (not an enum needing a
+# mapping decision the way US-69's/US-85's closed enums did): confirmed
+# against the complete real file, only "INFO" (93,738 lines) and "FATAL"
+# (6,262 lines) appear, both already handled by normalizer.py's existing
+# `_SEVERITY_ALIASES` table with zero new mapping code needed. Captured
+# generically as `[A-Z]+` (not just `INFO|FATAL`) since the public BGL
+# dataset's documented Level values also include WARNING/ERROR/SEVERE/
+# FAILURE -- all already in `_SEVERITY_ALIASES` too -- so a larger real
+# BGL export than this 100k-line excerpt is handled correctly without
+# needing a second fix later; an unrecognized level word would fall
+# through to the existing, honest UNKNOWN default, never guessed at.
+#
+# Timestamp: `<epoch_ts>` (e.g. `1117838570`) is a plain bare Unix epoch
+# in seconds -- already one of `_parse_timestamp()`'s existing fast-path
+# shapes (same one `hpc_cluster_numbered_event` already uses), so it's
+# used directly as the `timestamp` group rather than the line's OTHER,
+# more precise but non-standard timestamp representation
+# (`2005-06-03-15.42.50.363779`, dash/dot-separated with microseconds) --
+# no new `_TIMESTAMP_FORMATS` entry needed, and the epoch value alone is
+# real, complete, second-precision UTC data, not an approximation.
+#
+# See normalizer.py's own comment (search for "US-86") for how the
+# Message column recombines the real `label` field back in for the 2,613
+# real alert lines (so the alert code stays visible/searchable, same
+# "don't lose real captured information from the visible message"
+# precedent as apache_error_log's `[client <ip>]` recombination), while
+# the 97,387 ordinary "-"-label lines just show their own real `content`
+# text unchanged.
+#
+# `bgl2_100k.txt` was uploaded alongside 3 other files
+# (`robust_log_valid.csv`, `robust_log_train.csv`, `hdfs_train.txt`) --
+# all 3 are ML anomaly-detection training data (comma/space-separated
+# numeric event-ID sequences plus a binary label column), not real event
+# logs, and Gal's own request was scoped to BGL specifically ("add
+# support in parsing of bgl log files") -- deliberately out of scope
+# here, same "stay scoped to what's explicitly asked" discipline as
+# US-78's Zeus DGA domain list / US-69's HDFS anomaly_label.csv.
+LOG_FORMATS.extend([
+    ("bgl_ras_log_row", re.compile(
+        r"^(?P<label>\S+) "
+        r"(?P<timestamp>\d{9,10}) "
+        r"(?P<date>\d{4}\.\d{2}\.\d{2}) "
+        r"(?P<node>\S+) "
+        r"(?P<full_timestamp>\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}\.\d+) "
+        r"(?P<node_repeat>\S+) "
+        r"(?P<type>\S+) "
+        r"(?P<component>\S+) "
+        r"(?P<level>[A-Z]+) "
+        r"(?P<message>.+)$")),
+])
+
+# proxifier_process_event / proxifier_status_line -- US-87 (2026-09-04).
+# Gal uploaded `Proxifier.tar.gz` (containing the real `Proxifier.log`)
+# plus a fresh `logscan.log`, saying "same goes for proxifier logs"
+# (i.e. the same "Please open US" treatment just given to BGL/
+# authentication logs above).
+#
+# `Proxifier.log` is a real 21,329-line Proxifier (Windows proxy-client)
+# log, same LogHub family as this project's other now-supported formats.
+# Confirmed against the COMPLETE real file, 0 exceptions across all
+# 21,329 lines, split across exactly two real line shapes:
+#
+# 1. Per-connection lines (21,320 of 21,329) --
+#    `[<MM.DD HH:MM:SS>] <process>[ *<pid>] - <host>:<port>[ (IPv6)] <action>`
+#    where `<action>` is one of three real, mutually-exclusive shapes:
+#      - `close, <N> bytes sent, <N> bytes received, lifetime <time>` (10,212 lines)
+#      - `open through proxy <proxy_host>:<proxy_port> <protocol>` (10,227 lines)
+#      - `error : <error text>` (881 lines -- e.g. "Could not connect
+#        through proxy ... - Proxy closed the connection unexpectedly.",
+#        "... status code 403", "A connection request was canceled
+#        before the completion.")
+#    `process` can carry an optional ` *<pid>` suffix (e.g. `chrome.exe
+#    *64`, confirmed real -- not every process line has one). `(IPv6)`
+#    is a real, optional annotation between the endpoint and `error :`
+#    (confirmed on 3 real TeamViewer_Service.exe lines), never present
+#    on close/open lines in this file.
+#
+# 2. Standalone status lines (9 of 21,329), no process/endpoint at all --
+#      - `Warning : <text>` (2 lines, same real message text at two
+#        different timestamps -- "Connections do not originate from the
+#        applications. A third party network filter (e.g. antivirus) is
+#        detected.")
+#      - `Error : <text>` (1 line -- "Cannot send replay. WriteFile
+#        failed with error 109")
+#      - `(Automatic DNS mode detection) <text>` (6 lines -- DNS-mode
+#        toggle notices, e.g. "Local DNS service is unavailable. Name
+#        Resolution through proxy is enabled.")
+#
+# Two formats, not one, mirroring this project's established practice of
+# a distinct LOG_FORMATS entry per genuinely different real line shape
+# (e.g. Zeek's per-log-type formats, honeypot_ingest.py's per-channel
+# formats) rather than forcing a single regex to cover both. Order
+# matters here specifically: `proxifier_process_event` is listed FIRST
+# because it's the more specific shape (requires the real `process -
+# endpoint` structure); `proxifier_status_line` is deliberately scoped to
+# only its two known real prefixes (`Warning|Error :` / `(Automatic DNS
+# mode detection)`), never a bare catch-all, so it can never
+# accidentally swallow an unrelated bracket-timestamp log format that
+# doesn't happen to match the more specific pattern first -- same "don't
+# force a match" discipline as every other format in this file.
+#
+# Severity: neither shape has a `level` group feeding the generic path
+# directly except `proxifier_status_line`'s own literal "Warning"/"Error"
+# words (which already resolve via the existing `_SEVERITY_ALIASES`
+# table with zero new mapping code). See normalizer.py's own comment
+# (search for "US-87") for `proxifier_process_event`'s severity
+# (ERROR when `error_detail` is real, INFO otherwise -- the process
+# itself already used the word "error" to describe these lines, so this
+# isn't a guess) and for how each format's Message column is
+# reconstructed from its own captured detail group(s).
+LOG_FORMATS.extend([
+    ("proxifier_process_event", re.compile(
+        r"^\[(?P<timestamp>\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\] "
+        r"(?P<process>\S+)(?: \*(?P<pid>\d+))? - (?P<endpoint>\S+)(?: \(IPv6\))? "
+        r"(?:close, (?P<close_detail>.+)"
+        r"|open through proxy (?P<proxy_detail>.+)"
+        r"|error : (?P<error_detail>.+))$")),
+
+    ("proxifier_status_line", re.compile(
+        r"^\[(?P<timestamp>\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\] "
+        r"(?:(?P<level>Warning|Error) : (?P<message>.+)"
+        r"|(?P<dns_message>\(Automatic DNS mode detection\) .+))$")),
+])
+
+# healthapp_step_log_row -- US-88 (2026-09-04). Gal uploaded
+# `HealthApp.tar.gz` (containing the real `HealthApp.log`) plus a fresh
+# logscan.log, plus 2 Log Explorer screenshots of v4.9.133 showing every
+# HealthApp row landing at Severity: UNKNOWN, then directly: "and new US
+# for health app logs" (the same "open a US" treatment already given to
+# BGL/authentication/Proxifier logs above).
+#
+# `HealthApp.log` is a real 253,395-line excerpt from the public
+# HealthApp (Huawei step-counter Android app) dataset, same LogHub family
+# as this project's other now-supported formats. Real shape:
+#   <timestamp>|<component>|<pid>|<message>
+# e.g.:
+#   20171223-22:15:29:606|Step_LSC|30002312|onStandStepChanged 3579
+#
+# Confirmed against the COMPLETE real file: 253,394 of 253,395 lines
+# match (0 exceptions among genuine data -- see below for the 1 real
+# exception). `component` is one of 35 real distinct values (Step_LSC,
+# Step_SPUtils, Step_ExtSDM, HiH_HiSyncControl, etc. -- captured
+# generically, not enumerated, since a larger real export than this
+# 253k-line excerpt could have more). `pid` is a plain digit run (always
+# "30002312" in this excerpt, captured generically since it's real
+# per-process data, not assumed constant). `message` is free text with no
+# consistent internal structure across components -- captured as-is.
+#
+# Timestamp has a real, disclosed data-quality split, confirmed against
+# the complete file: 195,480 lines have the well-formed 8-digit-date
+# shape (`YYYYMMDD-H:M:S:ms`, H/M/S not always zero-padded -- e.g.
+# `20171223-22:15:29:606`); 57,914 lines have a genuinely TRUNCATED
+# 6-digit date (e.g. `201811-0:0:0:190` -- confirmed this is real
+# upstream data corruption in the public dataset itself, not an artifact
+# of this project's parsing: Python's own `datetime.strptime()` will
+# happily (mis)parse "201811" as a valid Y/m/d if given the chance, which
+# would silently fabricate a specific, wrong date with no real
+# evidentiary basis -- so this format's regex deliberately captures the
+# well-formed case into `timestamp` and the truncated case into a
+# DIFFERENT group, `malformed_timestamp`, that `_parse_timestamp()` never
+# sees, so those 57,914 rows honestly fall back to timestamp_fallback
+# instead of getting a fabricated date). The 1 real exception (out of
+# 253,395) is a single line with 121 leading NUL bytes before its real
+# content -- genuine file corruption in the uploaded file itself
+# (confirmed by inspecting the raw bytes directly), correctly left
+# unrecognized rather than force-matched, same discipline as this
+# project's other genuinely-corrupted-row precedents (US-38's CSV bundle
+# backslash-comma rows, US-78's Fortinet malformed-quote row).
+#
+# Severity: no native severity field exists in this format at all -- but
+# unlike zeek_loaded_scripts_data_row/macos_syslog_text (genuinely no
+# severity signal whatsoever), 7 real, closed, deterministic message
+# TEMPLATES (not arbitrary free-text keyword matching) account for every
+# real fail/error-flavored line in the complete file (1,704 of 253,395,
+# confirmed by normalizing all digit runs and counting distinct
+# templates -- 0 other templates contain "error"/"fail" anywhere):
+# "sendSyncFailedBroadcast" (792), "saveOneDetailData fail ..." (288),
+# "bulkSaveDetailHiHealthData fail errorCode = ..." (212),
+# "uploadStaticsToDB failed message=true" (212), "FAILED_SCREEN_OFF block
+# report" (185), "FAILED_ERROR_DATA" (10), "compareMidWareCacheAndLocalCache
+# onFailed" (5). See normalizer.py's own comment (search for "US-88") for
+# how these 7 real templates map to WARN while every other real message
+# (99.3% of the file) stays INFO.
+LOG_FORMATS.extend([
+    ("healthapp_step_log_row", re.compile(
+        r"^(?:(?P<timestamp>\d{8}-\d{1,2}:\d{1,2}:\d{1,2}:\d+)"
+        r"|(?P<malformed_timestamp>\d{1,7}-\d{1,2}:\d{1,2}:\d{1,2}:\d+))\|"
+        r"(?P<component>[^|]*)\|"
+        r"(?P<pid>\d+)\|"
+        r"(?P<message>.*)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""
