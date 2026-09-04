@@ -1380,11 +1380,30 @@ def ensure_query_planner_stats(conn: sqlite3.Connection) -> None:
     # machine at ~11M records). Set once per connection; SQLite scopes
     # `analysis_limit` to the connection it's set on, so this has no
     # effect on any other connection.
+    #
+    # 2026-09-03: split lock-wait from actual ANALYZE compute time, same
+    # instrumentation and same reasoning as the periodic refresh in
+    # search_service.py's `_add_records_locked()` -- see that call site's
+    # comment for the full writeup. This bootstrap call is far less likely
+    # to land on a busy connection (it only runs once, before a database
+    # has ever had stats at all), but the split costs nothing and keeps
+    # both ANALYZE call sites' logging consistent if this one is ever the
+    # one that needs to be diagnosed instead.
+    conn.execute("BEGIN IMMEDIATE")
+    lock_acquired = time.perf_counter()
     conn.execute("PRAGMA analysis_limit=1000")
     conn.execute("ANALYZE log_records")
+    analyze_done = time.perf_counter()
     conn.commit()
-    elapsed = time.perf_counter() - started
-    logger.warning("ensure_query_planner_stats: ran initial ANALYZE log_records in %.3fs", elapsed)
+    finished = time.perf_counter()
+    logger.warning(
+        "ensure_query_planner_stats: ran initial ANALYZE log_records in %.3fs "
+        "(lock-wait %.3fs, ANALYZE compute %.3fs, commit %.3fs)",
+        finished - started,
+        lock_acquired - started,
+        analyze_done - lock_acquired,
+        finished - analyze_done,
+    )
 
 
 def ensure_absence_alert_index(conn: sqlite3.Connection) -> None:

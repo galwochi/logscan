@@ -1250,13 +1250,43 @@ class SearchService:
         self._records_since_analyze += inserted
         if self._records_since_analyze >= _ANALYZE_REFRESH_THRESHOLD:
             analyze_started = time.perf_counter()
+            # 2026-09-03: split lock-wait from actual ANALYZE compute time --
+            # added during the investigation into escalating periodic-ANALYZE
+            # durations in Gal's real logscan.log (55.6s -> 86.9s -> 220.8s,
+            # despite `analysis_limit=1000` already being in place since
+            # v4.9.82 -- confirmed by benchmark to keep raw ANALYZE compute
+            # at ~0.003s even at 1.5M rows/10 indexes, so escalating
+            # multi-minute numbers here can't be genuine ANALYZE compute
+            # cost). `ANALYZE log_records` writes to `sqlite_stat1`, which
+            # needs THIS connection's own write transaction -- if another
+            # connection (e.g. AlertsEvaluateWorker's own connection, see
+            # alerts_evaluate_worker.py, which opens a fresh connection to
+            # this same db_path on every evaluate() cycle and does its own
+            # real INSERT/UPDATE+commit into `alerts`) is mid-write at that
+            # moment, SQLite silently blocks INSIDE a single execute() call
+            # for up to `_BUSY_TIMEOUT_SECONDS` (300s, schema.py) before
+            # raising "database is locked" -- a pure lock-wait would look
+            # IDENTICAL to slow ANALYZE compute in the old single-number log
+            # line. `BEGIN IMMEDIATE` acquires that same write lock up
+            # front, so timing it separately isolates the wait; SQLite would
+            # have done this same acquisition anyway inside the bare
+            # `ANALYZE` call -- this makes an existing wait visible, it does
+            # not add a new one or change what gets committed.
+            self.store.connection.execute("BEGIN IMMEDIATE")
+            lock_acquired = time.perf_counter()
             self.store.connection.execute("PRAGMA analysis_limit=1000")
             self.store.connection.execute("ANALYZE log_records")
+            analyze_done = time.perf_counter()
             self.store.connection.commit()
+            finished = time.perf_counter()
             self._records_since_analyze = 0
             logger.info(
-                "add_records: periodic ANALYZE log_records finished in %.3fs",
-                time.perf_counter() - analyze_started,
+                "add_records: periodic ANALYZE log_records finished in %.3fs "
+                "(lock-wait %.3fs, ANALYZE compute %.3fs, commit %.3fs)",
+                finished - analyze_started,
+                lock_acquired - analyze_started,
+                analyze_done - lock_acquired,
+                finished - analyze_done,
             )
 
         return inserted

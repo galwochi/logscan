@@ -16,9 +16,24 @@
 #define MyAppName "LogScan"
 #define MyAppPublisher "LogScan"
 #define MyAppExeName "LogScan.exe"
-; Where PyInstaller's --onedir build lands (see logscan.spec) -- this
-; script is compiled from the repo root, same as the PyInstaller step.
-#define MyAppSourceDir "dist\LogScan"
+; Where PyInstaller's --onedir build lands (see logscan.spec).
+;
+; UPDATE 2026-09-04: this used to read "dist\LogScan", on the assumption
+; that Inno Setup resolves relative paths the same way PyInstaller does
+; (relative to the process's current working directory, i.e. the repo
+; root, since both the PyInstaller and ISCC steps in
+; build-windows-installer.yml run from there). That assumption is wrong
+; -- Inno Setup resolves relative Source/OutputDir paths relative to the
+; .iss SCRIPT's own directory (packaging\), not the compiler process's
+; working directory. Real evidence: GitHub Actions run #2 (2026-09-03)
+; failed at the "Build installer with Inno Setup" step with "Error on
+; line 71 ... No files found matching
+; D:\a\logscan\logscan\packaging\dist\LogScan\*" -- ISCC was looking one
+; directory too deep, because PyInstaller actually writes to
+; <repo root>\dist\LogScan (no --distpath override, so it uses the repo
+; root, the process's real CWD), not <repo root>\packaging\dist\LogScan.
+; Fixed by going up one level from packaging\ to the repo root first.
+#define MyAppSourceDir "..\dist\LogScan"
 
 [Setup]
 ; This GUID is fixed FOREVER, across every version -- it's how Windows
@@ -42,7 +57,13 @@ DisableProgramGroupPage=yes
 ; "unrecognized publisher" warning on first run until this is signed --
 ; expected, not a bug; documented in README.md's installer section too.
 OutputBaseFilename=LogScan-Setup-{#MyAppVersion}
-OutputDir=installer_output
+; Same script-directory-relative resolution rule as MyAppSourceDir above
+; (see its 2026-09-04 comment) -- "installer_output" alone would write
+; here to packaging\installer_output\, but build-windows-installer.yml's
+; own "Upload installer as a build artifact" step looks for
+; installer_output/*.exe relative to the REPO ROOT. Going up one level
+; first keeps the two in agreement.
+OutputDir=..\installer_output
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
