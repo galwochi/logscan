@@ -285,7 +285,37 @@ _WAL_CHECKPOINT_THRESHOLD = 50_000
 # from 29.671s to 0.002s in this sandbox) are in `ensure_query_planner_
 # stats()`'s own updated docstring, schema.py -- this constant itself is
 # unchanged; only the ANALYZE call below now bounds its cost first.
-_ANALYZE_REFRESH_THRESHOLD = 1_000_000
+#
+# UPDATE 2026-09-04 (v4.9.133): `analysis_limit=1000` did NOT actually fix
+# this at Gal's real scale, contrary to what the sandbox benchmark above
+# showed -- his own logscan.log, WITH the new lock-wait/ANALYZE-compute/
+# commit split added this same day (see `_add_records_locked()` below),
+# caught this periodic ANALYZE taking 922.448s and 1114.814s, TWICE in
+# one session, with `lock-wait 0.000s` BOTH times -- i.e. definitively
+# NOT another connection blocking it (that hypothesis is now ruled out),
+# genuinely 922s/1114s of ANALYZE's own compute, on his real disk, with
+# `analysis_limit=1000` already in effect. Exactly the same class of gap
+# already disclosed as an unconfirmed risk back in the original v4.9.80/
+# v4.9.82 writeup (this sandbox's disk is not representative of Gal's
+# real machine) -- now directly confirmed as the live mechanism, for the
+# first time, instead of just a disclosed risk.
+#
+# We don't yet know WHY analysis_limit isn't bounding real-world cost the
+# way the sandbox benchmark predicted (possibly Gal's real table being
+# far larger than the 1.5M-row synthetic benchmark, possibly real disk
+# seek cost even for a "bounded" row sample scattered across a much
+# bigger B-tree, possibly something else) -- that's still open. What we
+# CAN do without understanding the exact mechanism: fire this periodic
+# refresh less often, so a long streaming ingest pays this cost fewer
+# times. Raised from 1,000,000 to 3,000,000 -- a straight 3x reduction in
+# how often a long import hits this stall. Honest tradeoff: query planner
+# statistics can now go up to 3x further out of date between refreshes
+# before this fires again (still far better than the zero-stats-ever
+# state that motivated ensure_query_planner_stats() in the first place --
+# see its own docstring, schema.py). This does NOT reduce the cost of any
+# individual firing, which real evidence shows can still be 15+ minutes
+# -- only how many times a given import has to pay it.
+_ANALYZE_REFRESH_THRESHOLD = 3_000_000
 
 # 2026-08-26 -- Gal confirmed a long Log Explorer search ("only search was
 # running, and imports") was the concurrent activity during two more
