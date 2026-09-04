@@ -1070,7 +1070,29 @@ class SearchService:
         record_file_fingerprint() is (see that method's own docstring) --
         a checkpoint is a pure optimization; losing the very last one to
         a mid-teardown race costs nothing but one extra (already cheap,
-        already-correct) full re-scan next time this file is re-added."""
+        already-correct) full re-scan next time this file is re-added.
+
+        US-89 (2026-09-04, AC per Gal -- real traceback: "Ingest failed
+        unexpectedly for Throughput.csv -- skipping this file (OverflowError:
+        Python int too large to convert to SQLite INTEGER)"). Root cause
+        was watcher.py handing this method a `byte_offset` that came from
+        `TextIOWrapper.tell()`'s mid-stream "opaque cookie" value, which is
+        NOT a real byte count and can be arbitrarily larger than SQLite's
+        64-bit INTEGER range (see watcher.py's _drain()/_check_and_read()
+        comments for the full writeup) -- fixed at the source there, so
+        `byte_offset` should always be a genuine, small file position by
+        the time it reaches here now. Also broadened this method's own
+        guard from just sqlite3.ProgrammingError to also catch
+        OverflowError directly, as defense in depth -- store.py's
+        _insert_row() already guards its own INSERT the same way (added
+        2026-08-12, for this exact exception type), and this method was
+        the one write path in the resume-checkpoint feature that didn't
+        match that precedent. A checkpoint write failing this way is
+        exactly as safe to skip as a closed-database race: it costs one
+        extra full re-scan next time this file is re-added, never data
+        loss (the records themselves were already durably stored via
+        on_chunk() before this checkpoint call ever runs -- see
+        ingest_worker.py's _run_streaming())."""
         try:
             self.store.connection.execute(
                 """
@@ -1092,6 +1114,14 @@ class SearchService:
                 "record_resume_checkpoint: database already closed (window closed mid-import) -- "
                 "skipping checkpoint for %s; records already stored so far are unaffected",
                 os.path.basename(source) or source,
+            )
+        except OverflowError as exc:
+            logger.warning(
+                "record_resume_checkpoint: skipping an unstorable checkpoint for %s (%s) -- "
+                "records already stored so far are unaffected; this file will do one extra "
+                "full re-scan instead of resuming, next time it's re-added",
+                os.path.basename(source) or source,
+                exc,
             )
 
     def clear_resume_checkpoint(self, source: str) -> None:

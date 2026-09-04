@@ -74,6 +74,15 @@ class _SourceState:
     _pending_start_byte_offset: int = 0
     _pending_start_line_number: int = 0
     _has_applied_start_position: bool = False
+    # US-89 (2026-09-04, AC per Gal -- real traceback: "Ingest failed
+    # unexpectedly for Throughput.csv -- skipping this file (OverflowError:
+    # Python int too large to convert to SQLite INTEGER)"). This is the
+    # REAL byte offset this class hands out as RawLineEvent.byte_offset,
+    # maintained by our own running count of bytes actually consumed --
+    # see _drain()'s own comment for why `state.handle.tell()` itself is
+    # NOT safe to use for this (or for the rotation-detection comparison
+    # in _check_and_read()) for every file shape.
+    _byte_offset: int = 0
 
 
 def _identity(st: os.stat_result) -> Optional[tuple]:
@@ -222,6 +231,22 @@ class FileWatcher:
             if state._pending_start_byte_offset > 0:
                 f.seek(state._pending_start_byte_offset)
                 state.line_number = state._pending_start_line_number
+                # US-89: our own running byte counter (see _drain()) has to
+                # resume from the same real position we just seek()'d to,
+                # not 0 -- otherwise the very first line read after a
+                # resume would be counted as if it started at byte 0 of
+                # this run, undercounting every offset from here on by
+                # exactly the resumed-past amount.
+                state._byte_offset = state._pending_start_byte_offset
+        else:
+            # US-89: any OTHER open of this _SourceState is either the very
+            # first open of a fresh (non-resuming) source, or a rotation-
+            # triggered reopen of a genuinely different file at the same
+            # path (_check_and_read()'s own rotation handling) -- either
+            # way this is new content starting at its own byte 0, so the
+            # running counter must restart at 0 too, never carry over a
+            # previous file's count.
+            state._byte_offset = 0
 
     def _check_and_read(self, state: _SourceState, flush_partial_line: bool = False) -> int:
         count = 0
@@ -271,7 +296,18 @@ class FileWatcher:
             return count
 
         path_sig = _identity(path_st)
-        handle_pos = state.handle.tell()
+        # US-89 (2026-09-04): this used to be `state.handle.tell()`, which
+        # is exactly the same unsafe "opaque cookie, not a real byte
+        # count" value discussed in _drain()'s comment above -- comparing
+        # it against `path_st.st_size` produced a FALSE "log rotation
+        # detected (rename/truncate)" warning for Throughput.csv (a real,
+        # never-rotated file), since its huge cookie value made
+        # `path_st.st_size < handle_pos` true every single time this ran.
+        # `state._byte_offset` is our own real running byte count (see
+        # _drain()), so this comparison now means what it always was
+        # meant to mean: "does the file on disk now report FEWER bytes
+        # than we've actually read from our open handle so far".
+        handle_pos = state._byte_offset
         renamed_or_replaced = path_sig is not None and path_sig != state.sig
         truncated_in_place = not renamed_or_replaced and path_st.st_size < handle_pos
 
@@ -307,11 +343,37 @@ class FileWatcher:
         try:
             for raw in _readlines_available(state.handle, flush_partial_line=flush_partial_line):
                 state.line_number += 1
+                # US-89 (2026-09-04): byte_offset used to be
+                # `state.handle.tell()`, taken right after this exact
+                # line's readline() call -- which is unsafe here. Real
+                # evidence: for Throughput.csv (bare-"\r"-terminated
+                # lines), `tell()` returns an opaque, encoding/decoder-
+                # state-dependent "cookie" for every line except the one
+                # that lands exactly on true EOF -- confirmed directly,
+                # values like 340282367000166625996085689099021713419,
+                # vastly larger than SQLite's 64-bit INTEGER range. That
+                # huge value flowed straight into NormalizedLogRecord.
+                # file_offset (normalizer.py) and, at the end of a chunk,
+                # into search_service.record_resume_checkpoint()'s
+                # "byte_offset" column -- the latter has no OverflowError
+                # guard (unlike store.py's own row insert, which does),
+                # so THAT write is what raised Gal's uncaught "OverflowError:
+                # Python int too large to convert to SQLite INTEGER" and
+                # killed the whole import. Using our own running count of
+                # real bytes actually consumed (`raw` re-encoded the same
+                # way the file was decoded) sidesteps tell()'s opaque-
+                # cookie behavior entirely -- confirmed directly this
+                # matches the true file size at EOF, and that a later
+                # `f.seek()` to one of these computed offsets correctly
+                # lands back at the right line boundary, so this stays
+                # fully compatible with the resume-checkpoint feature that
+                # depends on seeking back to a previously-recorded offset.
+                state._byte_offset += len(raw.encode("utf-8", errors="replace"))
                 event = RawLineEvent(
                     source_id=state.source_id,
                     file_path=state.path,
                     line_number=state.line_number,
-                    byte_offset=state.handle.tell(),
+                    byte_offset=state._byte_offset,
                     raw_text=raw.rstrip("\r\n"),
                     detected_at=time.time(),
                 )
@@ -417,7 +479,31 @@ def _readlines_available(f: TextIO, flush_partial_line: bool = False) -> Iterato
         line = f.readline()
         if not line:
             break  # EOF for now
-        if not line.endswith("\n"):
+        # US-89 (2026-09-04, AC per Gal -- real evidence: Throughput.csv, a
+        # genuine old-Mac-style CSV using bare "\r" line endings for every
+        # line except its very last, confirmed via raw-byte inspection: 30
+        # "\r" separators, one trailing "\n"). `f` is opened with
+        # newline="" (see _open()), which puts readline() in "universal
+        # newlines" RECOGNITION mode -- it already correctly splits on any
+        # of "\r", "\n", or "\r\n" as a complete line terminator, it just
+        # returns that terminator untranslated instead of normalizing it
+        # to "\n". Before this fix, this check only accepted a line ending
+        # in "\n" as "complete" -- so EVERY bare-"\r"-terminated line (all
+        # 30 real data rows in Throughput.csv) was wrongly treated as a
+        # still-being-written PARTIAL line, and since flush_partial_line=
+        # True (ingest_once()'s one-shot "Add Logs" read), this loop
+        # yielded that one line and then immediately `break`'d -- meaning
+        # only the file's first line (the header) was EVER read, no matter
+        # how many times the source was reopened. Confirmed directly:
+        # ingest_file() against the real file returned only 1 record
+        # before this fix. Accepting "\r" here too (in addition to "\n")
+        # fixes this for any bare-CR file without changing behavior for
+        # ordinary "\n"- or "\r\n"-terminated files at all -- readline()
+        # already resolved the "is this \r standalone, or the start of
+        # \r\n" ambiguity internally before ever returning the line, so a
+        # returned line ending in "\r" is always a genuine, complete line,
+        # never a guess.
+        if not line.endswith(("\n", "\r")):
             if flush_partial_line:
                 yield line
             else:
