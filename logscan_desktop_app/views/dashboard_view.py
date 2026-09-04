@@ -73,7 +73,17 @@ logger = get_logger(__name__)
 # copy of this exact wording rather than a cross-view import (see
 # alerts_view.py's `_format_display_timestamp` docstring note on why);
 # same convention continued here.
-_TRUNCATED_NOTE = " (Based on the most recent records -- more records exist than could be scanned at once.)"
+#
+# US-91 (2026-09-04, AC per Gal: "remove all the texts notes in all the UI
+# pages"): this is now the ENTIRE subtitle text (only shown when results
+# are actually truncated), not appended after a generic descriptive
+# sentence -- reworded from a mid-sentence fragment (" (Based on ...)")
+# into a standalone sentence accordingly. The generic "Real-time overview
+# across every ingested record..." sentence that used to precede it is
+# gone; this real, dynamic data-completeness signal is kept because it's
+# functional information (results may not be complete), not decorative
+# page-explainer text.
+_TRUNCATED_NOTE = "Based on the most recent records -- more records exist than could be scanned at once."
 
 # Navigation callback: (nav_key, explorer_filter_kwargs_or_None) -> None.
 # Wired up by MainWindow (see `_dashboard_navigate()`), so a click here can
@@ -440,13 +450,12 @@ class DashboardView(QWidget):
             error_timestamps, error_truncated = live.dashboard.error_volume
 
         truncated = ranked_truncated or alerts_truncated or volume_truncated or error_truncated
-        subtitle = (
-            "Real-time overview across every ingested record. Click a chart, issue, source, or "
-            "alert to jump to the underlying data in Log Explorer / Issues / Alert Center."
-        )
-        if truncated:
-            subtitle += _TRUNCATED_NOTE
-        self.subtitle.setText(subtitle)
+        # US-91: no more generic descriptive sentence -- the subtitle now
+        # only ever shows something when there's real, functional
+        # information to convey (a truncation warning), and is otherwise
+        # left empty/hidden.
+        self.subtitle.setText(_TRUNCATED_NOTE if truncated else "")
+        self.subtitle.setVisible(truncated)
         self.title.setText("Overview Dashboard")
 
         self.volume_histogram.set_buckets(compute_histogram([{"timestamp": t} for t in volume_timestamps]))
@@ -495,11 +504,11 @@ class DashboardView(QWidget):
 
     def _render_placeholder(self) -> None:
         self.title.setText("Overview Dashboard")
-        self.subtitle.setText(
-            "Placeholder shell (US-13). Real widgets -- volume over time, error-rate trend, top "
-            "sources -- fill in with real data (US-15) once at least one file has been added "
-            "(see Add Logs). Shown here is a sample only."
-        )
+        # US-91: placeholder mode has no real truncation concept -- nothing
+        # functional to show here, so the subtitle stays empty/hidden
+        # rather than carrying a generic descriptive sentence.
+        self.subtitle.setText("")
+        self.subtitle.setVisible(False)
         self.volume_histogram.set_buckets([])
         self.error_histogram.set_buckets([])
 

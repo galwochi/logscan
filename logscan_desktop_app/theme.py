@@ -18,8 +18,52 @@ Centralizing colors/fonts in one stylesheet-builder (rather than inline
 styles scattered across each view) is what lets a single font-scale
 change apply consistently everywhere -- same reasoning as the
 wireframe's CSS custom properties (`--font-scale`, `--sev-error-bg`, …).
+
+US-90 (2026-09-04, AC per Gal: "add dark mode option in the app UI").
+Every background/border/neutral-text color this module's QSS previously
+hardcoded as a single literal is now looked up from one of two palette
+dicts (`_LIGHT_PALETTE`/`_DARK_PALETTE`) below, keyed by semantic role
+(`bg`, `surface`, `text`, `text_muted`, ...) rather than by its literal
+hex value -- `build_stylesheet()` picks the palette to use from its new
+`dark_mode` argument. Three families of color are DELIBERATELY left
+unparameterized, unchanged in both modes:
+
+  1. ACCENT/ACCENT_DARK/ACCENT_LIGHT -- the app's one brand accent color
+     stays the same regardless of theme (matches how most dark-mode
+     implementations keep a single brand hue, only the neutral chrome
+     around it adapts).
+  2. SEVERITY_COLORS -- these are already vivid, saturated hues
+     (red/amber/green) chosen for their own contrast against either a
+     light or dark neutral backdrop; nothing about the wireframe's
+     "ERROR=red, WARN=yellow, INFO=green" requirement is theme-specific.
+  3. The sidebar (QFrame#sidebar and everything inside it) -- it was
+     ALREADY a fixed dark navy (#0f172a) in light mode (a permanent dark
+     navigation rail, the same idea VS Code's activity bar uses), so it
+     needs no change for dark mode at all; light mode's sidebar and dark
+     mode's sidebar are pixel-identical.
+
+The new `QLabel[secondaryText="true"]` rule (see build_stylesheet() below)
+is a new shared style class, following this file's own established
+`viewTitle`/`viewSubtitle`/`stackToggle`/`stackTrace`/`contextLines`/
+`dropZone` idiom (a Qt dynamic property + attribute selector, rather than
+each caller hardcoding its own inline `setStyleSheet()` color): several
+views (issues_view.py, explorer_view.py, add_logs_view.py, widgets.py)
+had their own `label.setStyleSheet("color: #475569;")` calls
+for a muted/secondary caption -- #475569 (slate-600) reads fine on a light
+background but has poor contrast against a dark one. Moving these onto
+this shared property means they repaint correctly the moment dark mode is
+toggled, via the exact same "rebuild the whole app stylesheet and
+reapply it" mechanism that already makes the A-/A+ font-scale control
+live-update every existing themed widget (see main_window.py's
+`_apply_theme()`) -- no per-view rewiring needed. The lighter grays used
+elsewhere for tertiary/disabled text (#94a3b8, #64748b) and the semantic
+status colors (error/warning/success reds/ambers/greens used inline in a
+few views) were checked directly and already read acceptably on both a
+light and a dark background, so those were deliberately left as plain
+inline styles, unchanged.
 """
 
+# ---- Brand accent -- same in both themes, see module docstring ----
 ACCENT = "#2563eb"
 ACCENT_DARK = "#1d4ed8"
 ACCENT_LIGHT = "#dbeafe"
@@ -27,7 +71,7 @@ ACCENT_LIGHT = "#dbeafe"
 # Severity/status colors -- (background, foreground). Matches
 # claude/us-12-ux-design-notes.md v2 and the wireframe's CSS variables
 # exactly: red=ERROR/FATAL/Triggered, yellow=WARN/Acknowledged,
-# green=INFO/Resolved.
+# green=INFO/Resolved. Same in both themes, see module docstring.
 SEVERITY_COLORS = {
     "ERROR": ("#e53935", "#ffffff"),
     "FATAL": ("#8e0000", "#ffffff"),
@@ -47,6 +91,80 @@ FONT_SCALE_MIN = 1.0
 FONT_SCALE_MAX = 1.5
 FONT_SCALE_STEP = 0.1
 
+# US-90: the two neutral-chrome palettes build_stylesheet() draws from.
+# Every key here is a semantic ROLE, not a color name -- the actual hex
+# values differ per mode, but what each role is USED for (see
+# build_stylesheet() below) stays identical between the two, which is
+# what keeps every existing QSS selector's structure unchanged and lets
+# this diff stay a pure find-the-literal/replace-with-a-lookup change.
+#
+#   bg            -- the main window/dialog background
+#   surface       -- the "card" background: inputs, tables, group boxes,
+#                    the topbar, the status bar, the detail panel
+#   surface_alt   -- a slightly recessed surface: table headers, the
+#                    stack-trace/context-lines text panes, the drop zone
+#   surface_muted -- the most recessed surface: disabled inputs, the
+#                    scrollbar track
+#   border        -- a subtle divider/outline (group boxes, tables, the
+#                    detail panel, table headers, the splitter handle)
+#   border_strong -- a more visible functional border (inputs, the topbar
+#                    bottom edge, the font-scale buttons, scrollbar
+#                    handles)
+#   text          -- default body text color
+#   text_strong   -- headings (view titles)
+#   text_muted    -- secondary/muted captions -- both the QSS-driven
+#                    font-scale-label/table-header/status-bar text AND
+#                    the new QLabel[secondaryText="true"] rule these
+#                    views' own inline styles now opt into (see module
+#                    docstring)
+#   accent_text   -- an accent-colored (not neutral-gray) label/border on
+#                    top of `surface`, e.g. the A-/A+ buttons and the
+#                    stack-trace expand/collapse toggle
+#   accent_hover  -- a light accent-tinted hover background for a button
+#                    that already uses `accent_text` for its resting color
+#   popup_select_bg / popup_select_fg -- a combo-box popup's highlighted
+#                    row (a distinct color from ACCENT's own selection
+#                    styling on QLineEdit/the closed QComboBox, matching
+#                    this rule's own pre-existing, pre-dark-mode choice)
+_LIGHT_PALETTE = {
+    "bg": "#eef2fb",
+    "surface": "#ffffff",
+    "surface_alt": "#f8fafc",
+    "surface_muted": "#f1f5f9",
+    "border": "#e2e8f0",
+    "border_strong": "#cbd5e1",
+    "text": "#1f2937",
+    "text_strong": "#0f172a",
+    "text_muted": "#64748b",
+    "accent_text": ACCENT_DARK,
+    "accent_hover": ACCENT_LIGHT,
+    "popup_select_bg": ACCENT_LIGHT,
+    "popup_select_fg": "#1f2937",
+}
+_DARK_PALETTE = {
+    "bg": "#0b1220",
+    "surface": "#1e293b",
+    "surface_alt": "#172236",
+    "surface_muted": "#111827",
+    "border": "#334155",
+    "border_strong": "#475569",
+    "text": "#e2e8f0",
+    "text_strong": "#f8fafc",
+    # Reuses the sidebar's own existing light-on-dark nav-text color
+    # (#cbd5e1, unchanged from the light theme -- see the sidebar's own
+    # selectors below) rather than inventing a new gray, so a muted label
+    # on a dark surface reads exactly like the sidebar's own dimmed nav
+    # labels already do.
+    "text_muted": "#cbd5e1",
+    # Sky-400 -- a bright, readable blue against a dark surface, replacing
+    # ACCENT_DARK (a MUCH darker blue tuned for a white background, which
+    # would have poor contrast against `surface`'s dark navy).
+    "accent_text": "#60a5fa",
+    "accent_hover": "#1e3a5f",
+    "popup_select_bg": "#1e3a5f",
+    "popup_select_fg": "#e2e8f0",
+}
+
 
 def severity_colors(label: str):
     """(background, foreground) hex pair for a severity/status label.
@@ -56,12 +174,19 @@ def severity_colors(label: str):
     return SEVERITY_COLORS.get((label or "").upper(), DEFAULT_BADGE_COLOR)
 
 
-def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
-    """The whole app's QSS, parameterized by the current font scale.
-    Re-generated and re-applied to the QApplication every time the user
-    clicks A-/A+ (Qt stylesheets don't support live CSS custom
-    properties/calc() the way the wireframe's CSS does, so the scale is
-    baked into concrete pt values here instead)."""
+def build_stylesheet(font_scale: float, nav_object_names: list, dark_mode: bool = False) -> str:
+    """The whole app's QSS, parameterized by the current font scale and
+    (US-90) light/dark mode. Re-generated and re-applied to the
+    QApplication every time the user clicks A-/A+ OR toggles dark mode
+    (Qt stylesheets don't support live CSS custom properties/calc() the
+    way the wireframe's CSS does, so both the scale and the palette are
+    baked into concrete values here instead, on every call).
+
+    `dark_mode` defaults to False so every pre-existing call site (and
+    this project's own test suite) keeps generating exactly the same
+    light-theme QSS it always has, unless it explicitly opts in."""
+    p = _DARK_PALETTE if dark_mode else _LIGHT_PALETTE
+
     base = round(BASE_FONT_PT * font_scale)
     small = max(9, round((BASE_FONT_PT - 1) * font_scale))
     large = round((BASE_FONT_PT + 6) * font_scale)
@@ -73,11 +198,11 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
 
     return f"""
     QMainWindow, #central-widget {{
-        background: #eef2fb;
+        background: {p['bg']};
     }}
     QWidget {{
         font-size: {base}pt;
-        color: #1f2937;
+        color: {p['text']};
     }}
     QFrame#sidebar {{
         background: #0f172a;
@@ -115,38 +240,58 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         font-size: {small}pt;
     }}
     QFrame#topbar {{
-        background: #ffffff;
-        border-bottom: 1px solid #cbd5e1;
+        background: {p['surface']};
+        border-bottom: 1px solid {p['border_strong']};
     }}
-    QPushButton#font-dec, QPushButton#font-inc {{
+    QPushButton#font-dec, QPushButton#font-inc, QPushButton#dark-mode-toggle {{
         font-weight: 700;
         padding: 4px 10px;
         border-radius: 4px;
-        border: 1px solid #cbd5e1;
-        background: #f1f5f9;
-        color: {ACCENT_DARK};
+        border: 1px solid {p['border_strong']};
+        background: {p['surface_muted']};
+        color: {p['accent_text']};
     }}
     QPushButton#font-dec:disabled, QPushButton#font-inc:disabled {{
-        color: #cbd5e1;
-        background: #f8fafc;
+        color: {p['border_strong']};
+        background: {p['surface_alt']};
     }}
     QLabel#font-scale-label {{
-        color: #64748b;
+        color: {p['text_muted']};
         font-size: {small}pt;
         min-width: 34px;
     }}
     QLabel[viewTitle="true"] {{
         font-size: {title}pt;
         font-weight: 700;
-        color: #0f172a;
+        color: {p['text_strong']};
     }}
     QLabel[viewSubtitle="true"] {{
-        color: #64748b;
+        color: {p['text_muted']};
         font-size: {small}pt;
     }}
+    /* US-90: shared "muted secondary caption" style class -- see this
+    module's own docstring for why this exists (several views' own inline
+    `setStyleSheet("color: #475569;")` calls, replaced with
+    `label.setProperty("secondaryText", True)`, now repaint correctly on
+    every dark-mode toggle instead of staying stuck at a light-mode-only
+    hardcoded color). */
+    QLabel[secondaryText="true"] {{
+        color: {p['text_muted']};
+    }}
+    /* US-90: explorer_view.py's small always-visible "?" syntax-hint badge
+    (see its own comment there) hardcoded BOTH a text color (#475569) and a
+    border color (#cbd5e1) in one inline setStyleSheet() call -- unlike the
+    other secondaryText conversions in this file, its border needed to move
+    here too, since #cbd5e1 is this exact palette's own light-mode
+    `border_strong` value: leaving it hardcoded would have kept drawing a
+    light-mode-only ring around the badge after switching to dark mode. */
+    QLabel#explorer-search-help {{
+        color: {p['text_muted']};
+        border: 1px solid {p['border_strong']};
+    }}
     QGroupBox {{
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
+        background: {p['surface']};
+        border: 1px solid {p['border']};
         border-radius: 8px;
         margin-top: 12px;
         font-weight: 600;
@@ -156,7 +301,7 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         subcontrol-origin: margin;
         left: 10px;
         padding: 0 4px;
-        color: #475569;
+        color: {p['text_muted']};
     }}
     /* Added 2026-08-12 (AC per Gal: search box rendering with a black
     background, and a black block over the "Source" filter label).
@@ -167,9 +312,9 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     input in the app (the query box, the since/until fields) shares this
     one rule, so this fixes all of them at once, not just the query box. */
     QLineEdit {{
-        background: #ffffff;
-        color: #1f2937;
-        border: 1px solid #cbd5e1;
+        background: {p['surface']};
+        color: {p['text']};
+        border: 1px solid {p['border_strong']};
         border-radius: 6px;
         padding: 5px 8px;
         selection-background-color: {ACCENT};
@@ -179,7 +324,7 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         border: 1px solid {ACCENT};
     }}
     QLineEdit:disabled {{
-        background: #f1f5f9;
+        background: {p['surface_muted']};
         color: #94a3b8;
     }}
     /* Added 2026-08-31 (AC per Gal: "Please open new bug to fix the black
@@ -204,9 +349,9 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     would have left the open dropdown list still falling back to the dark
     OS default, which is exactly what Gal's screenshot shows. */
     QComboBox {{
-        background: #ffffff;
-        color: #1f2937;
-        border: 1px solid #cbd5e1;
+        background: {p['surface']};
+        color: {p['text']};
+        border: 1px solid {p['border_strong']};
         border-radius: 6px;
         padding: 5px 8px;
         selection-background-color: {ACCENT};
@@ -216,7 +361,7 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         border: 1px solid {ACCENT};
     }}
     QComboBox:disabled {{
-        background: #f1f5f9;
+        background: {p['surface_muted']};
         color: #94a3b8;
     }}
     QComboBox::drop-down {{
@@ -224,12 +369,12 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         width: 20px;
     }}
     QComboBox QAbstractItemView {{
-        background: #ffffff;
-        color: #1f2937;
-        border: 1px solid #cbd5e1;
+        background: {p['surface']};
+        color: {p['text']};
+        border: 1px solid {p['border_strong']};
         outline: none;
-        selection-background-color: {ACCENT_LIGHT};
-        selection-color: #1f2937;
+        selection-background-color: {p['popup_select_bg']};
+        selection-color: {p['popup_select_fg']};
     }}
     /* Same reasoning as QLineEdit above -- the Source filter's checkbox
     list is wrapped in a QScrollArea (see explorer_view.py's
@@ -240,27 +385,27 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     the standard Qt stylesheet idiom for reaching a scroll area's content
     widget) covers any current or future scroll area in the app. */
     QScrollArea {{
-        background: #ffffff;
+        background: {p['surface']};
         border: none;
     }}
     QScrollArea > QWidget > QWidget {{
-        background: #ffffff;
+        background: {p['surface']};
     }}
     QListWidget, QTableWidget {{
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
+        background: {p['surface']};
+        border: 1px solid {p['border']};
         border-radius: 8px;
         font-size: {base}pt;
     }}
     QListWidget::item {{
-        border-bottom: 1px solid #f1f5f9;
+        border-bottom: 1px solid {p['surface_muted']};
     }}
     QHeaderView::section {{
-        background: #f8fafc;
-        color: #64748b;
+        background: {p['surface_alt']};
+        color: {p['text_muted']};
         padding: 4px;
         border: none;
-        border-bottom: 1px solid #e2e8f0;
+        border-bottom: 1px solid {p['border']};
         font-size: {small}pt;
     }}
     /* Added 2026-08-13 (AC per Gal: a black square in the top-left corner
@@ -272,9 +417,9 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     the OS/Qt default (dark) palette instead of matching the header row
     right next to it. */
     QTableCornerButton::section {{
-        background: #f8fafc;
+        background: {p['surface_alt']};
         border: none;
-        border-bottom: 1px solid #e2e8f0;
+        border-bottom: 1px solid {p['border']};
     }}
     /* Added 2026-08-13 (round 2 -- AC per Gal: a NEW black bar spotted
     below Log Explorer's results table, past the last visible row, after
@@ -294,13 +439,13 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     QAbstractScrollArea-based widget (QListWidget, a future QTextEdit,
     etc.) was exposed to the exact same risk. */
     QScrollBar:vertical {{
-        background: #f1f5f9;
+        background: {p['surface_muted']};
         width: 12px;
         margin: 0;
         border: none;
     }}
     QScrollBar::handle:vertical {{
-        background: #cbd5e1;
+        background: {p['border_strong']};
         min-height: 24px;
         border-radius: 5px;
     }}
@@ -316,13 +461,13 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         background: none;
     }}
     QScrollBar:horizontal {{
-        background: #f1f5f9;
+        background: {p['surface_muted']};
         height: 12px;
         margin: 0;
         border: none;
     }}
     QScrollBar::handle:horizontal {{
-        background: #cbd5e1;
+        background: {p['border_strong']};
         min-width: 24px;
         border-radius: 5px;
     }}
@@ -345,7 +490,7 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     QScrollArea/QTableCornerButton above -- styled proactively here rather
     than waiting for a screenshot to confirm it happens again. */
     QDialog {{
-        background: #eef2fb;
+        background: {p['bg']};
     }}
     /* Added 2026-08-13, alongside Log Explorer's new results/detail
     QSplitter (AC per Gal: "bottom window get cut need to enlarge it").
@@ -357,7 +502,7 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
     of this same bug class this session. Styled proactively here rather
     than waiting for another screenshot. */
     QSplitter::handle {{
-        background: #e2e8f0;
+        background: {p['border']};
     }}
     QSplitter::handle:vertical {{
         height: 6px;
@@ -369,47 +514,47 @@ def build_stylesheet(font_scale: float, nav_object_names: list) -> str:
         background: #94a3b8;
     }}
     QFrame#detail-panel {{
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
+        background: {p['surface']};
+        border: 1px solid {p['border']};
         border-radius: 8px;
     }}
     QPushButton[stackToggle="true"] {{
         border: 1px solid {ACCENT};
         border-radius: 6px;
-        color: {ACCENT_DARK};
-        background: #ffffff;
+        color: {p['accent_text']};
+        background: {p['surface']};
         padding: 5px 12px;
         font-size: {small}pt;
         font-weight: 600;
     }}
     QPushButton[stackToggle="true"]:hover {{
-        background: {ACCENT_LIGHT};
+        background: {p['accent_hover']};
     }}
     QPlainTextEdit[stackTrace="true"] {{
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: {p['surface_alt']};
+        border: 1px solid {p['border']};
         border-radius: 6px;
         font-family: Consolas, monospace;
         font-size: {small}pt;
     }}
     QTextEdit[contextLines="true"] {{
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: {p['surface_alt']};
+        border: 1px solid {p['border']};
         border-radius: 6px;
         font-family: Consolas, monospace;
         font-size: {small}pt;
     }}
     QStatusBar {{
-        background: #ffffff;
-        color: #64748b;
+        background: {p['surface']};
+        color: {p['text_muted']};
     }}
     QFrame[dropZone="true"] {{
-        background: #f8fafc;
+        background: {p['surface_alt']};
         border: 2px dashed {ACCENT};
         border-radius: 10px;
     }}
     QLabel#drop-zone-hint {{
-        color: #64748b;
+        color: {p['text_muted']};
         font-size: {large}pt;
         font-weight: 600;
     }}

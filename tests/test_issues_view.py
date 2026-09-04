@@ -42,7 +42,12 @@ def test_issues_view_with_no_detection_service_shows_placeholder(qtbot):
     view = IssuesView()
     qtbot.addWidget(view)
     assert view.issues_list.count() == len(TOP_ISSUES)
-    assert "Placeholder shell" in view.subtitle.text()
+    # US-91 (2026-09-04): the generic "Placeholder shell"/"Real ranked
+    # list" descriptive sentences were removed -- the subtitle is now only
+    # ever populated with a real truncation warning (never applicable in
+    # placeholder mode), so it stays empty/hidden here.
+    assert view.subtitle.text() == ""
+    assert view.subtitle.isHidden()
     assert view.title.text() == f"Issues ({TOTAL_ISSUE_COUNT})"
 
 
@@ -54,7 +59,8 @@ def test_issues_view_with_a_detection_service_but_no_records_shows_placeholder(q
     detection = DetectionService(service)
     view = IssuesView(detection_service=detection, search_service=service)
     qtbot.addWidget(view)
-    assert "Placeholder shell" in view.subtitle.text()
+    assert view.subtitle.text() == ""
+    assert view.subtitle.isHidden()
 
 
 def test_issues_view_shows_real_ranked_issues_once_data_exists(qtbot, tmp_path):
@@ -78,7 +84,11 @@ def test_issues_view_shows_real_ranked_issues_once_data_exists(qtbot, tmp_path):
 
     assert view.issues_list.count() == 1, "4 occurrences of the same normalized error must cluster into ONE issue row"
     assert view.title.text() == "Issues (1)"
-    assert "Real ranked list" in view.subtitle.text()
+    # US-91: no truncation applies here (only 1 clustered issue) -- the
+    # subtitle stays empty/hidden, same as placeholder mode, now that the
+    # generic "Real ranked list" descriptive sentence is gone.
+    assert view.subtitle.text() == ""
+    assert view.subtitle.isHidden()
 
     assert view.detail_panel.isHidden()
     first_item = view.issues_list.item(0)
@@ -123,14 +133,17 @@ def test_issues_view_auto_refreshes_when_a_new_file_is_ingested(qtbot, tmp_path)
 
     view = IssuesView(detection_service=detection, search_service=service, store=store)
     qtbot.addWidget(view)
-    assert "Placeholder shell" in view.subtitle.text()
+    assert view.subtitle.text() == ""
 
     lines = [_log_line(BASE, "ERROR", "java.lang.Exception: boom")]
     result = _ingest(tmp_path, "app.log", lines)
     service.add_records(result.records)
     store.add_result(result)  # fires resultsChanged -- same signal ExplorerView already listens to
 
-    assert "Real ranked list" in view.subtitle.text()
+    # US-91: still no truncation (only 1 real issue) -- subtitle stays
+    # empty; issues_list actually reflecting the real record is the signal
+    # this left placeholder mode.
+    assert view.subtitle.text() == ""
     assert view.issues_list.count() == 1
 
 
@@ -149,7 +162,7 @@ def test_clicking_a_placeholder_row_after_real_data_has_since_arrived_does_not_c
     detection = DetectionService(service)
     view = IssuesView(detection_service=detection, search_service=service)
     qtbot.addWidget(view)
-    assert "Placeholder shell" in view.subtitle.text()
+    assert view.subtitle.text() == ""
     placeholder_item = view.issues_list.item(0)
 
     result = _ingest(tmp_path, "app.log", [_log_line(BASE, "ERROR", "java.lang.Exception: boom")])

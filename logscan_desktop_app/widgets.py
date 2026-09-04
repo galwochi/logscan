@@ -189,7 +189,11 @@ class ContextLinesPanel(QWidget):
         layout.setSpacing(6)
 
         heading = QLabel("Surrounding log context")
-        heading.setStyleSheet("font-weight: 600; color: #475569;")
+        # US-90 (2026-09-04): moved off a hardcoded inline color onto the
+        # shared secondaryText style class (see theme.py's own docstring)
+        # so this repaints correctly when dark mode is toggled.
+        heading.setStyleSheet("font-weight: 600;")
+        heading.setProperty("secondaryText", True)
         layout.addWidget(heading)
 
         self.text_edit = QTextEdit()
@@ -278,7 +282,11 @@ def make_source_path_row(path: str, testid_prefix: str) -> QWidget:
 
     label = QLabel(path)
     label.setObjectName(f"{testid_prefix}-source-path-label")
-    label.setStyleSheet("color: #475569; font-family: Consolas, monospace;")
+    # US-90 (2026-09-04): moved off a hardcoded inline color onto the
+    # shared secondaryText style class (see theme.py's own docstring) so
+    # this repaints correctly when dark mode is toggled.
+    label.setStyleSheet("font-family: Consolas, monospace;")
+    label.setProperty("secondaryText", True)
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     layout.addWidget(label, stretch=1)
 

@@ -219,18 +219,14 @@ class AddLogsView(QWidget):
         title.setProperty("viewTitle", True)
         layout.addWidget(title)
 
-        subtitle = QLabel(
-            "Drag and drop log files anywhere on this screen, or use "
-            "Browse. Each file is ingested and parsed for real (US-05 "
-            "file watching + US-06 parsing/normalization) -- its records "
-            "then appear at the top of Log Explorer, not just here. Large "
-            "files run in the background and can be cancelled without "
-            "freezing the app."
-        )
-        subtitle.setObjectName("add-logs-subtitle")
-        subtitle.setProperty("viewSubtitle", True)
-        subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        # US-91 (2026-09-04, AC per Gal: "remove all the texts notes in all
+        # the UI pages"): the page subtitle used to carry a static
+        # descriptive sentence here explaining drag-and-drop usage -- this
+        # page has no dynamic/functional content that ever needs to live in
+        # a subtitle, so it's removed entirely rather than left empty. The
+        # drop zone's own "Drop log files here"/"or" labels below are
+        # functional UI labels for the drag-and-drop control itself, not a
+        # descriptive text note, and are unaffected by this.
 
         self.drop_zone = QFrame()
         self.drop_zone.setObjectName("drop-zone")
@@ -267,7 +263,7 @@ class AddLogsView(QWidget):
 
         self.progress_label = QLabel("")
         self.progress_label.setObjectName("add-logs-progress-label")
-        self.progress_label.setStyleSheet("color: #475569;")
+        self.progress_label.setProperty("secondaryText", True)
         progress_layout.addWidget(self.progress_label, stretch=1)
 
         self.cancel_button = QPushButton("Cancel")
@@ -287,7 +283,8 @@ class AddLogsView(QWidget):
         layout.addWidget(self.status_label)
 
         recent_heading = QLabel("Recently added")
-        recent_heading.setStyleSheet("font-weight: 600; color: #475569;")
+        recent_heading.setStyleSheet("font-weight: 600;")
+        recent_heading.setProperty("secondaryText", True)
         layout.addWidget(recent_heading)
 
         self.recent_list = QListWidget()

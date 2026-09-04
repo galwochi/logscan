@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from logscan_desktop_app import __build_date__, __version__, theme
+from logscan_desktop_app import __build_date__, __version__, app_settings, theme
 from logscan_desktop_app.alert_service import AlertService
 from logscan_desktop_app.app_logging import default_log_dir, get_logger
 from logscan_desktop_app.detection_service import DetectionService
@@ -149,6 +149,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"LogScan v{__version__}")
         self.resize(1150, 760)
         self.font_scale = 1.0
+        # US-90 (2026-09-04, AC per Gal: "add dark mode option in the app
+        # UI" -- persisted across restarts, per Gal's own choice when
+        # asked). Unlike font_scale above (which always resets to 100% on
+        # every launch, by design), dark mode is loaded from the small
+        # settings file app_settings.py manages -- see that module's own
+        # docstring for why this is a plain JSON dotfile rather than
+        # QSettings.
+        self.dark_mode = app_settings.load_dark_mode()
 
         central = QWidget()
         central.setObjectName("central-widget")
@@ -193,6 +201,18 @@ class MainWindow(QMainWindow):
         self.font_inc_button.setObjectName("font-inc")
         self.font_inc_button.clicked.connect(self.increase_font)
         topbar_layout.addWidget(self.font_inc_button)
+
+        # US-90 (2026-09-04, AC per Gal: "add dark mode option in the app
+        # UI" -- placed in the topbar next to A-/A+, per Gal's own choice
+        # when asked where it should live). One button, toggling between
+        # a moon (currently light, click to go dark) and a sun (currently
+        # dark, click to go light) -- same "icon shows what clicking it
+        # DOES, not the current state" convention already used elsewhere
+        # in this app (e.g. the sidebar collapse button's ◀/▶ arrows).
+        self.dark_mode_button = QPushButton()
+        self.dark_mode_button.setObjectName("dark-mode-toggle")
+        self.dark_mode_button.clicked.connect(self.toggle_dark_mode)
+        topbar_layout.addWidget(self.dark_mode_button)
 
         outer_layout.addWidget(topbar)
 
@@ -672,14 +692,31 @@ class MainWindow(QMainWindow):
         self.font_scale = round(max(theme.FONT_SCALE_MIN, self.font_scale - theme.FONT_SCALE_STEP), 2)
         self._apply_theme()
 
+    # ---- Dark mode (AC per Gal 2026-09-04) ----
+    # Mirrors the A-/A+ control's own "flip the flag, rebuild/reapply the
+    # whole app stylesheet" pattern immediately above -- dark mode is just
+    # one more axis `theme.build_stylesheet()` bakes in, alongside
+    # font_scale, so toggling it live-restyles every already-built widget
+    # in the app exactly the same way clicking A+ already does, no
+    # per-view code needed (see theme.py's own module docstring for the
+    # one exception -- a handful of views' inline `setStyleSheet()` calls,
+    # already moved onto this same mechanism via a shared property).
+    def toggle_dark_mode(self) -> None:
+        self.dark_mode = not self.dark_mode
+        app_settings.save_dark_mode(self.dark_mode)
+        self._apply_theme()
+        logger.info("Dark mode %s", "enabled" if self.dark_mode else "disabled")
+
     def _apply_theme(self) -> None:
         nav_object_names = [object_name for _key, object_name, _label in NAV_ITEMS]
         app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(theme.build_stylesheet(self.font_scale, nav_object_names))
+            app.setStyleSheet(theme.build_stylesheet(self.font_scale, nav_object_names, dark_mode=self.dark_mode))
         self.font_scale_label.setText(f"{round(self.font_scale * 100)}%")
         self.font_dec_button.setEnabled(self.font_scale > theme.FONT_SCALE_MIN)
         self.font_inc_button.setEnabled(self.font_scale < theme.FONT_SCALE_MAX)
+        self.dark_mode_button.setText("☀️ Light" if self.dark_mode else "\U0001F319 Dark")
+        self.dark_mode_button.setToolTip("Switch to light mode" if self.dark_mode else "Switch to dark mode")
 
     def closeEvent(self, event) -> None:
         """Stop any in-flight Add Logs work before the window closes.

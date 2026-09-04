@@ -480,11 +480,11 @@ class ExplorerView(QWidget):
         title.setProperty("viewTitle", True)
         layout.addWidget(title)
 
-        self.subtitle = QLabel()
-        self.subtitle.setObjectName("explorer-subtitle")
-        self.subtitle.setProperty("viewSubtitle", True)
-        self.subtitle.setWordWrap(True)
-        layout.addWidget(self.subtitle)
+        # US-91 (2026-09-04, AC per Gal: "remove all the texts notes in all
+        # the UI pages"): the page subtitle used to carry only a generic,
+        # static descriptive sentence here (unlike Dashboard/Issues/Alert
+        # Center, this page has no dynamic truncation warning ever worth
+        # keeping), so it's removed entirely rather than left empty.
 
         search_row = QHBoxLayout()
         search_label = QLabel("Query:")
@@ -508,10 +508,15 @@ class ExplorerView(QWidget):
         self.search_help_label = QLabel("?")
         self.search_help_label.setObjectName("explorer-search-help")
         self.search_help_label.setToolTip(_QUERY_SYNTAX_HINT)
+        # US-90: color and border now come from theme.py's QSS rule for
+        # this exact objectName (QLabel#explorer-search-help) instead of
+        # being hardcoded here, so this badge repaints correctly on every
+        # dark-mode toggle -- only the non-color layout properties stay
+        # inline (sizing/alignment/font-weight-static, not palette-dependent).
         self.search_help_label.setStyleSheet(
-            "color: #475569; font-weight: 600; border: 1px solid #cbd5e1; "
-            "border-radius: 9px; min-width: 16px; max-width: 16px; "
-            "min-height: 16px; max-height: 16px; qproperty-alignment: AlignCenter;"
+            "font-weight: 600; border-radius: 9px; min-width: 16px; "
+            "max-width: 16px; min-height: 16px; max-height: 16px; "
+            "qproperty-alignment: AlignCenter;"
         )
         self.search_help_label.setCursor(Qt.CursorShape.WhatsThisCursor)
         search_row.addWidget(self.search_help_label)
@@ -800,7 +805,8 @@ class ExplorerView(QWidget):
         self.source_summary_label = QLabel("No sources yet")
         self.source_summary_label.setObjectName("explorer-source-summary")
         self.source_summary_label.setWordWrap(True)
-        self.source_summary_label.setStyleSheet("color: #475569; font-size: 9pt;")
+        self.source_summary_label.setStyleSheet("font-size: 9pt;")
+        self.source_summary_label.setProperty("secondaryText", True)
         source_box_layout.addWidget(self.source_summary_label)
 
         self.choose_sources_button = QPushButton("Choose sources...")
@@ -1084,10 +1090,6 @@ class ExplorerView(QWidget):
         has_real_data = self._search_service.has_any_records()
 
         if not has_real_data:
-            self.subtitle.setText(
-                "Placeholder shell (US-13). Files added via Add Logs appear here as real, "
-                "searchable rows with a time histogram and filters. Click a row for detail."
-            )
             self.filter_panel.setVisible(False)
             self.histogram.setVisible(False)
             self.match_count_label.setVisible(False)
@@ -1096,10 +1098,6 @@ class ExplorerView(QWidget):
             self._populate_table()
             return
 
-        self.subtitle.setText(
-            "Real-time search/filter/timeline over every ingested record (US-08's query "
-            "language + US-07's persistent index). Click a row for detail."
-        )
         self.search_box.setEnabled(True)
         self.filter_panel.setVisible(True)
         # US-84 (2026-09-03): `_rebuild_sources()` now runs `_run_search()`
@@ -1890,7 +1888,7 @@ class ExplorerView(QWidget):
 
         fields = QLabel(f"{row.timestamp}    Severity: {row.severity}    Source: {row.source_label}")
         fields.setObjectName("explorer-detail-fields")
-        fields.setStyleSheet("color: #475569;")
+        fields.setProperty("secondaryText", True)
         self._detail_layout.addWidget(fields)
 
         if row.timestamp_is_inferred:

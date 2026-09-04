@@ -58,7 +58,11 @@ def test_dashboard_shows_placeholder_sample_before_any_data(qtbot):
     assert dashboard.top_sources_list.count() == 0
     assert dashboard.volume_histogram._buckets == []
     assert dashboard.error_histogram._buckets == []
-    assert "Placeholder" in dashboard.subtitle.text()
+    # US-91 (2026-09-04): the generic descriptive/placeholder subtitle
+    # sentence was removed -- placeholder mode now shows nothing here at
+    # all (no functional truncation warning applies with no data yet).
+    assert dashboard.subtitle.text() == ""
+    assert dashboard.subtitle.isHidden()
 
 
 # ==== real data: all five widgets ====
@@ -91,7 +95,11 @@ def test_dashboard_top_issues_and_active_alerts_reflect_real_data(qtbot, tmp_pat
     _ingest(win, qtbot, tmp_path, name="errors.log", content=lines + "\n")
 
     assert dashboard.top_issues_list.count() >= 1
-    assert "Placeholder" not in dashboard.subtitle.text()
+    # US-91 (2026-09-04): the subtitle no longer carries a "Placeholder" vs
+    # "real" descriptive sentence to distinguish modes by -- top_sources_list
+    # already reflecting real data (asserted elsewhere in this file) and
+    # top_issues_list being non-empty here are the real signal that this
+    # left placeholder mode.
 
 
 def test_dashboard_volume_histogram_covers_every_ingested_record(qtbot, tmp_path):

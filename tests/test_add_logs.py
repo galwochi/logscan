@@ -352,8 +352,12 @@ def test_ingested_file_records_flow_all_the_way_to_issues_and_alerts(qtbot, tmp_
     # views' own titles do (v4.9.20: the badges used to be a fixed
     # sample_data.py number baked in at import time and never touched
     # again -- see main_window.py's `_wire_nav_badge()` for the fix).
-    assert "Placeholder shell" in issues.subtitle.text()
-    assert "Placeholder shell" in alerts.subtitle.text()
+    # US-91 (2026-09-04): the generic "Placeholder shell"/"Real ranked
+    # list"/"Real alert rules" descriptive subtitle sentences were
+    # removed -- placeholder mode now leaves the subtitle empty, same as
+    # real mode with nothing truncated (see issues_view.py/alerts_view.py's
+    # own US-91 comments), so this is checked via each view's own title
+    # count instead, right below.
     assert win.nav_buttons["issues"].text() == f"\U0001F41E  Issues ({TOTAL_ISSUE_COUNT})"
     assert win.nav_buttons["alerts"].text() == f"\U0001F514  Alert Center ({ACTIVE_ALERT_COUNT})"
 
@@ -367,13 +371,11 @@ def test_ingested_file_records_flow_all_the_way_to_issues_and_alerts(qtbot, tmp_
     # exact signature has ever been seen in this (fresh, in-memory)
     # database, and that rule is enabled by default (see
     # alert_rules.py's default_rules()).
-    qtbot.waitUntil(lambda: "Real ranked list" in issues.subtitle.text(), timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: issues.title.text() == "Issues (1)", timeout=_WAIT_TIMEOUT_MS)
     assert issues.issues_list.count() == 1
-    assert issues.title.text() == "Issues (1)"
 
-    qtbot.waitUntil(lambda: "Real alert rules" in alerts.subtitle.text(), timeout=_WAIT_TIMEOUT_MS)
+    qtbot.waitUntil(lambda: alerts.title.text() == "Alert Center (1)", timeout=_WAIT_TIMEOUT_MS)
     assert alerts.alerts_list.count() == 1
-    assert alerts.title.text() == "Alert Center (1)"
 
     # v4.9.20 fix, asserted directly: the sidebar badges must now track
     # these same real counts, not the placeholder numbers checked above.

@@ -21,3 +21,17 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolated_logscan_db(monkeypatch):
     monkeypatch.setattr("logscan_desktop_app.search_service.default_db_path", lambda: ":memory:")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_logscan_settings(monkeypatch, tmp_path):
+    """US-90 (2026-09-04): same reasoning as `_isolated_logscan_db` above,
+    for the new persisted dark-mode preference (app_settings.py). Unlike
+    the database, a JSON settings file has no ":memory:"-equivalent
+    in-process-only mode -- it always needs a real path to read/write --
+    so this redirects it to a fresh, isolated file under pytest's own
+    per-test `tmp_path` instead, which is just as effective at preventing
+    one test's dark-mode toggle from leaking into another's, or any test
+    from ever touching Gal's real ~/.logscan/settings.json."""
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr("logscan_desktop_app.app_settings.default_settings_path", lambda: str(settings_path))

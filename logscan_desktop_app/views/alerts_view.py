@@ -104,8 +104,12 @@ logger = get_logger(__name__)
 # resolved/acknowledged ones drop out of the top 200; the disclosed
 # subtitle note below says so explicitly rather than truncating silently.
 _MAX_RENDERED_ACTIVE_ALERTS = 200
+# US-91 (2026-09-04): reworded from a mid-sentence fragment (a leading
+# space, meant to continue a since-removed descriptive sentence) into a
+# standalone sentence -- this is now the ENTIRE subtitle text when shown,
+# not an appended fragment. See _render_lists()'s own US-91 comment.
 _ACTIVE_ALERTS_TRUNCATED_NOTE = (
-    " Showing the {shown} most recently triggered of {total} active alerts "
+    "Showing the {shown} most recently triggered of {total} active alerts "
     "(older ones stay recorded -- acknowledge/resolve some to bring them into view, "
     "or narrow with \"Manage Rules…\")."
 )
@@ -608,12 +612,6 @@ class AlertsView(QWidget):
         self.current_count = len(active)
         self.countChanged.emit(self.current_count)
         self.title.setText(f"Alert Center ({len(active)})")
-        subtitle = (
-            "Real alert rules (US-16): Threshold, New error type, Anomaly/spike, and "
-            "Absence/silence, each with a persisted Triggered → Acknowledged → Resolved "
-            "lifecycle. Repeated triggers of the same condition are grouped, not "
-            "re-notified individually. Use “Manage Rules…” to configure what fires."
-        )
 
         query = self.filter_box.text()
         if query.strip():
@@ -624,11 +622,20 @@ class AlertsView(QWidget):
             filtered_history = history
 
         rendered_active = filtered_active[:_MAX_RENDERED_ACTIVE_ALERTS]
-        if len(filtered_active) > _MAX_RENDERED_ACTIVE_ALERTS:
-            subtitle += _ACTIVE_ALERTS_TRUNCATED_NOTE.format(
-                shown=len(rendered_active), total=len(filtered_active)
-            )
-        self.subtitle.setText(subtitle)
+        # US-91 (2026-09-04, AC per Gal: "remove all the texts notes in all
+        # the UI pages"): the generic "Real alert rules (US-16): Threshold,
+        # New error type..." descriptive sentence is gone -- the subtitle
+        # now only ever shows something when there's real, functional
+        # information to convey (the active-alerts truncation warning,
+        # reworded to stand alone instead of continuing a removed
+        # sentence), and is otherwise left empty/hidden.
+        is_truncated = len(filtered_active) > _MAX_RENDERED_ACTIVE_ALERTS
+        self.subtitle.setText(
+            _ACTIVE_ALERTS_TRUNCATED_NOTE.format(shown=len(rendered_active), total=len(filtered_active))
+            if is_truncated
+            else ""
+        )
+        self.subtitle.setVisible(is_truncated)
 
         for alert in rendered_active:
             self._add_active_row(alert)
@@ -1006,12 +1013,11 @@ class AlertsView(QWidget):
         self.current_count = ACTIVE_ALERT_COUNT
         self.countChanged.emit(self.current_count)
         self.title.setText(f"Alert Center ({ACTIVE_ALERT_COUNT})")
-        self.subtitle.setText(
-            "Placeholder shell (US-13). Once at least one file has been added (see Add Logs), "
-            "this fills in with real alert rules (US-16): Threshold, New error type, "
-            "Anomaly/spike, and Absence/silence, each with a Triggered → Acknowledged → "
-            "Resolved lifecycle. Shown here is a sample only."
-        )
+        # US-91: placeholder mode has no real truncation concept -- nothing
+        # functional to show here, so the subtitle stays empty/hidden
+        # rather than carrying a generic descriptive sentence.
+        self.subtitle.setText("")
+        self.subtitle.setVisible(False)
         _clear_list_widget_with_item_widgets(self.alerts_list)
         _clear_list_widget_with_item_widgets(self.history_list)
         for alert in ACTIVE_ALERTS:

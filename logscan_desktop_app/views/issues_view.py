@@ -303,14 +303,18 @@ class IssuesView(QWidget):
         self.current_count = len(ranked)
         self.countChanged.emit(self.current_count)
         self.title.setText(f"Issues ({len(ranked)})")
-        subtitle = (
-            "Real ranked list: US-09 clustering groups matching ERROR/FATAL records into "
-            "one issue each; US-11 scoring orders them worst/most-important first. Click a "
-            "row for detail."
+        # US-91 (2026-09-04, AC per Gal: "remove all the texts notes in all
+        # the UI pages"): the generic "Real ranked list: US-09 clustering
+        # groups..." descriptive sentence is gone -- the subtitle now only
+        # ever shows something when there's real, functional information to
+        # convey (a truncation warning, reworded here to stand alone
+        # instead of continuing a removed sentence), and is otherwise left
+        # empty/hidden.
+        self.subtitle.setText(
+            "Based on the most recent records -- more ERROR/FATAL records exist than could be "
+            "scanned at once." if truncated else ""
         )
-        if truncated:
-            subtitle += " (Based on the most recent records -- more ERROR/FATAL records exist than could be scanned at once.)"
-        self.subtitle.setText(subtitle)
+        self.subtitle.setVisible(truncated)
 
         for issue_score in ranked:
             issue = issue_score.issue
@@ -334,11 +338,11 @@ class IssuesView(QWidget):
         self.current_count = TOTAL_ISSUE_COUNT
         self.countChanged.emit(self.current_count)
         self.title.setText(f"Issues ({TOTAL_ISSUE_COUNT})")
-        self.subtitle.setText(
-            "Placeholder shell (US-13). Once at least one file has been added (see Add Logs), "
-            "this fills in with the real ranked list (US-09 clustering + US-11 scoring). Shown "
-            "here is a sample only. Click a row for detail."
-        )
+        # US-91: placeholder mode has no real truncation concept -- nothing
+        # functional to show here, so the subtitle stays empty/hidden
+        # rather than carrying a generic descriptive sentence.
+        self.subtitle.setText("")
+        self.subtitle.setVisible(False)
         for issue in TOP_ISSUES:
             item = QListWidgetItem()
             item.setData(_ISSUE_DATA_ROLE, issue)  # stash the dataclass for the click handler
@@ -412,7 +416,10 @@ class IssuesView(QWidget):
             f"First seen: {_format_display_timestamp(issue.first_seen)}    "
             f"Last seen: {_format_display_timestamp(issue.last_seen)}"
         )
-        fields.setStyleSheet("color: #475569;")
+        # US-90 (2026-09-04): moved off a hardcoded inline color onto the
+        # shared secondaryText style class (see theme.py's own docstring)
+        # so this repaints correctly when dark mode is toggled.
+        fields.setProperty("secondaryText", True)
         fields.setWordWrap(True)
         self._detail_layout.addWidget(fields)
 
@@ -469,7 +476,10 @@ class IssuesView(QWidget):
         self._detail_layout.addWidget(heading)
 
         fields = QLabel(f"Occurrences: {issue.occurrence_count}    Severity: {issue.severity}")
-        fields.setStyleSheet("color: #475569;")
+        # US-90 (2026-09-04): moved off a hardcoded inline color onto the
+        # shared secondaryText style class (see theme.py's own docstring)
+        # so this repaints correctly when dark mode is toggled.
+        fields.setProperty("secondaryText", True)
         self._detail_layout.addWidget(fields)
 
         source_path_row = make_source_path_row(issue.source_path, testid_prefix="issue")
