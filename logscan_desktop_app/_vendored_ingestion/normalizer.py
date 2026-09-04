@@ -2554,6 +2554,21 @@ class Normalizer:
             tags.append("blank_line")
         if record.is_multiline:
             tags.append("multiline")
+        if getattr(event, "truncated", False):
+            # 2026-09-04 (see watcher.py's MAX_RAW_LINE_CHARS for the full
+            # incident writeup -- a real 44.5MB single "line" froze the UI).
+            # `getattr(..., False)` rather than `event.truncated` directly:
+            # RawLineEvent's own default already covers every real caller,
+            # but this stays defensive against any test double/stand-in
+            # event object elsewhere in this project's test suite that
+            # doesn't define the attribute at all, the same defensive style
+            # already used for event.raw_text/event.file_path just above and
+            # below. Deliberately NOT added to search_service.py's
+            # _HIDDEN_BY_DEFAULT_TAGS -- unlike blank_line/no_native_
+            # severity (content that's legitimately uninteresting by
+            # default), a truncated line is exactly the kind of anomaly Gal
+            # would want to notice, not one more reason to hide it.
+            tags.append("line_truncated")
         if timestamp is None and record.format == "kavremover_trace":
             # US-41 (2026-08-20): see _KAVREMOVER_FILENAME_DATE_RE's own
             # comment above -- derive the date from the source filename

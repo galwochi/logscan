@@ -206,7 +206,13 @@ def _normalized_basename(path: str) -> str:
 # hidden from Explorer's DEFAULT view by _search() below, since it's pure
 # visual noise (real example: anomaly_labels.txt's blank line 2). Still
 # fully visible by explicitly checking the "Blank source line" tag filter.
-KNOWN_TAGS = ["unrecognized", "multiline", "timestamp_fallback", "reference_file", "timestamp_from_filename", "blank_line", "no_native_severity", "own_log"]
+#
+# "line_truncated" added 2026-09-04 (watcher.py's MAX_RAW_LINE_CHARS --
+# real live incident: a 44.5MB single "line" froze the UI). Deliberately
+# NOT added to _HIDDEN_BY_DEFAULT_TAGS below -- unlike blank_line/
+# no_native_severity, this marks a genuine anomaly in the source file that
+# Gal would want to notice, not routine noise to hide by default.
+KNOWN_TAGS = ["unrecognized", "multiline", "timestamp_fallback", "reference_file", "timestamp_from_filename", "blank_line", "no_native_severity", "own_log", "line_truncated"]
 
 # Tag(s) hidden from Explorer's default (no-tag-selected) view -- see
 # "blank_line"'s own comment above. Checking that tag explicitly (whether

@@ -41,6 +41,40 @@ from typing import Callable, Dict, Iterator, Optional, TextIO
 
 MAX_SOURCES = 10  # US-01 confirmed decision: max simultaneous tailed sources
 
+# 2026-09-04 (real live incident, AC per Gal: "UI is not responsive several
+# minutes already", screenshotted as "LogScan v4.9.136 (Not Responding)").
+# Root-caused by directly measuring Gal's real, uploaded file
+# (thunderbird_test_abnormal, 842MB, extracted from a .tar.gz he'd imported
+# expecting real Thunderbird syslog content): one single "line" in that
+# file is ~44.5MB (46,716,330 bytes at line 4303 of 4309) -- not a real log
+# line at all, but the file itself turned out to be the same ML anomaly-
+# detection training/testing sequence data already flagged for a different
+# story (US-93's own Thunderbird investigation), never genuine log text.
+# That one line flowing whole through every downstream stage -- per-line
+# format-detection regex, normalizer.py's multi-pass redaction regex, FTS5
+# indexing, and ultimately Explorer's table/detail-panel rendering -- is
+# what actually froze the Qt UI thread; ingestion of the SAME file was
+# already independently confirmed catastrophically slow before that (4309
+# records took 637s, 55.5s of which was just the SQLite store phase).
+#
+# No genuine log line -- even an unusually large one (a big stack trace, a
+# verbose JSON blob) -- is remotely this size; real-world log lines this
+# project has ever seen top out at a few KB. Capping raw_text here means a
+# future pathological file (whether truly malformed, or -- like this one --
+# simply not a log file at all) can never again single-handedly blow up
+# every downstream stage the way this one did, while a normal line (even a
+# generously large one) is completely unaffected: 64 KiB is roughly 1,000x
+# a typical single log line.
+#
+# Deliberately NOT silently dropping the rest of the line (this project's
+# established "every line is accounted for" principle -- see
+# _readlines_available()'s own 2026-08-21 fix above for the precedent):
+# the line is truncated, not discarded, and tagged (RawLineEvent.truncated
+# below, threaded through to normalizer.py's new "line_truncated" tag) so
+# it's still visible and honestly labeled in Log Explorer instead of just
+# vanishing.
+MAX_RAW_LINE_CHARS = 65536  # 64 KiB
+
 
 @dataclass(frozen=True)
 class RawLineEvent:
@@ -51,6 +85,12 @@ class RawLineEvent:
     byte_offset: int
     raw_text: str
     detected_at: float  # unix timestamp (seconds)
+    # 2026-09-04 (see MAX_RAW_LINE_CHARS above for the full incident this
+    # exists to prevent): True when raw_text was cut short of the real
+    # line's full length because it exceeded MAX_RAW_LINE_CHARS. Defaults
+    # to False so every pre-existing call site/test that constructs a
+    # RawLineEvent without this argument keeps working unchanged.
+    truncated: bool = False
 
 
 class FileWatcherError(Exception):
@@ -369,13 +409,31 @@ class FileWatcher:
                 # fully compatible with the resume-checkpoint feature that
                 # depends on seeking back to a previously-recorded offset.
                 state._byte_offset += len(raw.encode("utf-8", errors="replace"))
+                # MAX_RAW_LINE_CHARS (see its own comment above): the byte-
+                # offset accounting just above already used the FULL,
+                # untruncated `raw` string -- this must stay that way (the
+                # resume-checkpoint/seek-back feature depends on real file
+                # positions, not the length of whatever we chose to keep
+                # in memory) -- only raw_text, what actually flows to
+                # format-matching/redaction/storage/UI from here on, is
+                # ever capped.
+                raw_text = raw.rstrip("\r\n")
+                full_len = len(raw_text)
+                truncated = full_len > MAX_RAW_LINE_CHARS
+                if truncated:
+                    raw_text = (
+                        raw_text[:MAX_RAW_LINE_CHARS]
+                        + f" …[LogScan TRUNCATED this line: {full_len:,} chars total, "
+                        f"kept the first {MAX_RAW_LINE_CHARS:,} — see the 'Truncated line' tag filter]"
+                    )
                 event = RawLineEvent(
                     source_id=state.source_id,
                     file_path=state.path,
                     line_number=state.line_number,
                     byte_offset=state._byte_offset,
-                    raw_text=raw.rstrip("\r\n"),
+                    raw_text=raw_text,
                     detected_at=time.time(),
+                    truncated=truncated,
                 )
                 self._on_line(event)
                 n += 1

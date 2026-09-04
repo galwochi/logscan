@@ -828,6 +828,7 @@ class ExplorerView(QWidget):
             "blank_line": "Blank source line (hidden by default)",
             "no_native_severity": "No native severity in source format (hidden by default)",
             "own_log": "LogScan's own log (hidden by default)",
+            "line_truncated": "Truncated line (source line was too large)",
         }
         for tag in KNOWN_TAGS:
             box = QCheckBox(tag_labels.get(tag, tag))
