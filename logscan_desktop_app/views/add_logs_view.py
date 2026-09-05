@@ -209,6 +209,17 @@ class AddLogsView(QWidget):
         # it -- a file that can't even be stat'd shouldn't be silently
         # skipped next time either).
         self._current_file_stat = None
+        # 2026-09-05 (AC per Gal, real disk-full incident -- see
+        # ingest_worker.py's disk_full Signal / store.py's DiskFullError
+        # for the full writeup): True from the moment a worker reports
+        # disk-full until Gal clicks Resume. While True, nothing in this
+        # view is allowed to auto-advance the queue -- not
+        # _on_worker_disk_full() itself, and not ingest_paths() reacting
+        # to more files being dropped in while paused (its own existing
+        # "start immediately if nothing's in flight" guard below is
+        # extended to also check this flag, otherwise dropping in even one
+        # more file while paused would silently un-pause the queue).
+        self._disk_full_paused = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -282,6 +293,17 @@ class AddLogsView(QWidget):
         self.status_label.setVisible(False)
         layout.addWidget(self.status_label)
 
+        # 2026-09-05 (disk-full pause -- see _disk_full_paused's own
+        # comment above). Hidden unless the queue is currently paused for
+        # this specific reason; a plain per-file error (_on_worker_error())
+        # never shows this, since that case keeps advancing the queue on
+        # its own and has nothing for Gal to manually resume.
+        self.resume_button = QPushButton("Resume import")
+        self.resume_button.setObjectName("add-logs-resume")
+        self.resume_button.clicked.connect(self._on_resume_clicked)
+        self.resume_button.setVisible(False)
+        layout.addWidget(self.resume_button, alignment=Qt.AlignmentFlag.AlignLeft)
+
         recent_heading = QLabel("Recently added")
         recent_heading.setStyleSheet("font-weight: 600;")
         recent_heading.setProperty("secondaryText", True)
@@ -351,7 +373,7 @@ class AddLogsView(QWidget):
         # processEvents() calls mean this method can be re-entered while a
         # previous file is still being stored, synchronously, on this
         # same thread).
-        if self._current_worker is None and not self._storing:
+        if self._current_worker is None and not self._storing and not self._disk_full_paused:
             self._start_next()
 
     def _should_skip_unchanged(self, path: str) -> bool:
@@ -521,6 +543,7 @@ class AddLogsView(QWidget):
         worker.finished_ok.connect(self._on_worker_finished)
         worker.cancelled.connect(self._on_worker_cancelled)
         worker.error.connect(self._on_worker_error)
+        worker.disk_full.connect(self._on_worker_disk_full)
         worker.finished.connect(worker.deleteLater)  # QThread's own signal -- releases the thread object
         self._current_worker = worker
 
@@ -841,6 +864,49 @@ class AddLogsView(QWidget):
             "Any other queued files will still be processed."
         )
         self.status_label.setVisible(True)
+        self._start_next()
+
+    def _on_worker_disk_full(self, path: str) -> None:
+        """2026-09-05, AC per Gal (real logscan.log: a disk-full event mid-
+        import silently skipped 1,983 records across 8 files over ~23
+        minutes, with every subsequent queued file hammering the same
+        unwinnable retry). Unlike _on_worker_error() just above, this
+        does NOT call _start_next() -- Gal's own explicit choice, when
+        asked, over keeping US-57's normal "one file's problem never stops
+        the others" behavior: every other queued file would fail this
+        exact same way until disk space is actually freed, so silently
+        continuing would just repeat the incident file-by-file. The
+        queue itself is left untouched (not cleared) -- Resume picks up
+        exactly where this left off, once Gal has actually freed space."""
+        filename = os.path.basename(path) or path
+        self._current_worker = None
+        self._current_file_stat = None
+        self._disk_full_paused = True
+        self.status_label.setStyleSheet("color: #e53935;")
+        queued_note = (
+            f" {len(self._queue)} file(s) are still queued and will resume from where they left off."
+            if self._queue
+            else ""
+        )
+        self.status_label.setText(
+            f"Import stopped -- your disk is full (while importing {filename}). Some of its records may not "
+            f"have been saved -- re-add it later, once space is free, to store the rest (already-stored "
+            f"records won't be duplicated). Free up space, then click Resume import to continue.{queued_note}"
+        )
+        self.status_label.setVisible(True)
+        self.progress_row.setVisible(False)
+        self.resume_button.setVisible(True)
+
+    def _on_resume_clicked(self) -> None:
+        """Manual resume for the disk-full pause above -- deliberately not
+        automatic: retrying immediately after the exact same condition
+        that just stopped the queue would almost certainly just repeat it.
+        If space genuinely wasn't freed, the very next file simply hits
+        _on_worker_disk_full() again with the same clear message -- an
+        honest outcome, not a bug."""
+        self._disk_full_paused = False
+        self.resume_button.setVisible(False)
+        self.status_label.setVisible(False)
         self._start_next()
 
     def _on_cancel_clicked(self) -> None:

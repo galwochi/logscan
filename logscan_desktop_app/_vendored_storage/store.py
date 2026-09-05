@@ -28,9 +28,45 @@ from logscan_desktop_app.app_logging import get_logger
 
 from .schema import connect
 
-__all__ = ["LogStore", "RetentionResult", "row_to_dict"]
+__all__ = ["LogStore", "RetentionResult", "row_to_dict", "DiskFullError"]
 
 logger = get_logger(__name__)
+
+
+class DiskFullError(Exception):
+    """Raised by _insert_row()/insert_many() when SQLite reports the disk
+    (or the database's configured size quota) is full -- 2026-09-05, AC
+    per Gal: a real logscan.log showed the disk running out mid-import,
+    which used to be treated identically to a single malformed row
+    (_insert_row()'s broad `except (OverflowError, sqlite3.Error)` below
+    logs "skipping one unstorable record" and keeps looping). That's the
+    right behavior for a row-specific problem, but disk-full is a
+    SYSTEMIC, non-recoverable-without-user-action condition: it will not
+    resolve itself on the next row, or the next file. Confirmed directly
+    against that real logscan.log: 1,983 individual records across 8
+    different source files were silently skipped this way over roughly
+    23 minutes, with the app never telling Gal anything was wrong until
+    he happened to notice Explorer looked incomplete much later.
+
+    Distinguished from every other sqlite3.Error by matching SQLite's own
+    literal message text ("disk is full" -- confirmed verbatim in the
+    real log, SQLite's standard wording for SQLITE_FULL) rather than an
+    errno/exception subtype, since sqlite3 wraps this condition in a
+    plain OperationalError indistinguishable by type from any other
+    constraint/type error _insert_row() is deliberately lenient about.
+
+    See insert_many()'s own docstring for what happens once this is
+    raised (partial progress is committed, not lost, before re-raising),
+    and ingest_worker.py's run()/add_logs_view.py's
+    _on_worker_disk_full() for how this propagates all the way out to a
+    clear, one-time message that pauses the whole import queue instead of
+    hammering every subsequent file with the identical, unwinnable
+    retry (Gal's own explicit choice when asked, over keeping US-57's
+    per-file-independent behavior for this specific failure mode)."""
+
+
+def _is_disk_full_error(exc: sqlite3.Error) -> bool:
+    return "disk is full" in str(exc).lower()
 
 
 def _severity_str(value: Any) -> str:
@@ -222,7 +258,23 @@ class LogStore:
                 """,
                 params,
             )
-        except (OverflowError, sqlite3.Error) as exc:
+        except sqlite3.Error as exc:
+            # 2026-09-05: disk-full is deliberately NOT treated like every
+            # other sqlite3.Error below -- see DiskFullError's own
+            # docstring (top of this module) for why silently skipping and
+            # continuing is actively harmful for this specific condition,
+            # unlike a single malformed/out-of-range row.
+            if _is_disk_full_error(exc):
+                raise DiskFullError(str(exc)) from exc
+            logger.warning(
+                "skipping one unstorable record (id=%r, source=%r, line=%r): %s",
+                getattr(record, "id", "?"),
+                getattr(record, "source", "?"),
+                getattr(record, "line_number", "?"),
+                exc,
+            )
+            return False
+        except OverflowError as exc:
             logger.warning(
                 "skipping one unstorable record (id=%r, source=%r, line=%r): %s",
                 getattr(record, "id", "?"),
@@ -287,15 +339,30 @@ class LogStore:
         make it in yet, not a fresh duplicate copy of everything."""
         count = 0
         total = 0
-        for total, r in enumerate(records, start=1):
-            if self._insert_row(r):
-                count += 1
-            if total % progress_every == 0:
-                if on_progress is not None:
-                    on_progress(total)
-                if should_cancel is not None and should_cancel():
-                    self._conn.commit()
-                    return count
+        try:
+            for total, r in enumerate(records, start=1):
+                if self._insert_row(r):
+                    count += 1
+                if total % progress_every == 0:
+                    if on_progress is not None:
+                        on_progress(total)
+                    if should_cancel is not None and should_cancel():
+                        self._conn.commit()
+                        return count
+        except DiskFullError:
+            # 2026-09-05: same "partial progress is kept, not rolled back"
+            # principle should_cancel()'s own early return above already
+            # follows -- whatever records DID fit before the disk filled
+            # up are real, valid, already-parsed records; throwing them
+            # away on top of the disk-full condition itself would make a
+            # bad situation worse for no reason. Re-raised (not swallowed)
+            # so the caller -- all the way up through add_records() to
+            # ingest_worker.py's run() -- can react to this SPECIFIC,
+            # systemic condition distinctly from an ordinary per-file
+            # error (see DiskFullError's own docstring for why that
+            # distinction matters here).
+            self._conn.commit()
+            raise
         self._conn.commit()
         if on_progress is not None and total and total % progress_every != 0:
             on_progress(total)  # final call always reflects the true total, not just the last checkpoint

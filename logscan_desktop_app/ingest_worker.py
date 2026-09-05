@@ -29,6 +29,7 @@ from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
+from logscan_desktop_app._vendored_storage.store import DiskFullError
 from logscan_desktop_app.app_logging import get_logger
 from logscan_desktop_app.ingest_pipeline import IngestResult, ingest_file
 from logscan_desktop_app.search_service import hash_file_contents
@@ -94,6 +95,16 @@ class IngestWorker(QThread):
     # propagates straight out to this same except block, exactly like any
     # other unexpected ingest failure.
     error = Signal(str, str)
+    # path -- 2026-09-05, AC per Gal (real logscan.log: a disk-full event
+    # mid-import). Emitted instead of `error` specifically for
+    # DiskFullError (see store.py's own docstring for the full incident):
+    # unlike every other unexpected failure, this one is systemic and will
+    # recur identically for every other queued file until Gal frees disk
+    # space, so add_logs_view.py's handler for THIS signal deliberately
+    # does NOT advance to the next queued file the way _on_worker_error()
+    # always does -- see that method's own docstring, and
+    # _on_worker_disk_full()'s, for the rest of this fix.
+    disk_full = Signal(str)
 
     def __init__(self, path: str, parent=None, search_service_db_path: Optional[str] = None) -> None:
         super().__init__(parent)
@@ -140,6 +151,25 @@ class IngestWorker(QThread):
                     on_progress=lambda stage, count: self.progress.emit(stage, count),
                     should_cancel=lambda: self._cancel_requested,
                 )
+        except DiskFullError:
+            # 2026-09-05: caught BEFORE the generic `except Exception`
+            # below (Python tries except clauses in order, and
+            # DiskFullError IS an Exception, so this must come first) --
+            # see disk_full Signal's own comment for why this gets its own
+            # distinct signal instead of falling through to the generic
+            # error path. Whatever this file's own already-stored records
+            # were before the disk filled up are already committed (see
+            # store.py's insert_many()) -- nothing further to report about
+            # THIS file's own progress here, only that the queue as a
+            # whole needs to stop.
+            elapsed = time.perf_counter() - started
+            logger.error(
+                "Ingest stopped: %s after %.2fs -- disk is full (pausing the whole import queue)",
+                self._path,
+                elapsed,
+            )
+            self.disk_full.emit(self._path)
+            return
         except Exception as exc:  # noqa: BLE001 -- deliberate outer safety net, see error Signal's comment
             # Added 2026-08-19. ingest_file() is documented to "never
             # raise" (ingest_pipeline.py's own docstring), and one real gap
