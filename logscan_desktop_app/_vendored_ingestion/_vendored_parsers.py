@@ -2705,6 +2705,41 @@ LOG_FORMATS.extend([
         r"(?P<message>.*)$")),
 ])
 
+# awsctd_api_call_sequence -- US-92 (2026-09-06). Gal uploaded
+# `awsctd_test_normal.tar.gz` (90,321 lines) and `awsctd_train.txt` (913
+# lines) plus a screenshot of an already-added `awsctd_test_abnormal`
+# file showing every row at Severity: UNKNOWN with the raw, unsplit line
+# as its message, then directly: "Please open US to add support in
+# awsctd logs format with correct severity values."
+#
+# AWSCTD (public malware-behavior dataset, Windows API/syscall traces
+# per sample) shape, confirmed against BOTH complete uploaded files
+# (91,234 combined lines, 100% match, 0 exceptions):
+#   <origin>/<id1>_<id2>_<id3>,<space-separated integers>
+# e.g.:
+#   AllMalwarePlusClean2/400_6_7465,101 101 15 17 40 17 23 23 17 13 23 ...
+#
+# No timestamp, no severity field, no free-text message at all -- just a
+# label and a run of API-call ID integers (10 to 1,000 of them per real
+# line). `<origin>` (one of exactly 4 values seen: AllMalwarePlusClean(2)/
+# MalwarePlusClean(2)) is NOT a per-row clean/malicious flag -- confirmed
+# it's just which of the 4 original dataset export files a row came
+# from: both uploaded files mix all 4 origin values in similar
+# proportions, including the file Gal named "_normal". The middle
+# `<id2>` (6, 2, etc.) is a per-class sample-count stratum (only 11
+# distinct values across awsctd_train.txt: 010/020/040/060/080/100/200/
+# 400/600/800/1000, each with a similar row share) -- also not a
+# severity signal. See claude/us-92-awsctd-log-format-notes.md for the
+# full investigation. Severity is derived from the SOURCE FILENAME
+# instead (see normalizer.py, search "US-92") -- the only signal
+# available at all, confirmed with Gal directly via AskUserQuestion
+# before implementing (he already names his own exported files
+# "_normal"/"_abnormal").
+LOG_FORMATS.extend([
+    ("awsctd_api_call_sequence", re.compile(
+        r"^(?P<label>\w+/\w+(?:_\w+)*),(?P<sequence>\d+(?: \d+)*)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""

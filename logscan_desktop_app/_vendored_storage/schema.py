@@ -49,6 +49,7 @@ __all__ = [
     "ensure_timestamp_index",
     "ensure_reference_file_index",
     "ensure_source_counts_backfilled",
+    "ensure_severity_counts_backfilled",
     "ensure_timestamp_fallback_index",
     "ensure_own_log_index",
     "ensure_source_timestamp_index",
@@ -321,6 +322,40 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS log_records_source_count_ad AFTER DELETE ON log_records BEGIN
     UPDATE source_counts SET cnt = cnt - 1 WHERE source = old.source;
+END;
+
+-- v4.9.139: a small, always-in-sync summary table for
+-- SearchService.timestamps_for_volume()/records_for_detection() -- one row
+-- per DISTINCT severity value (typically TRACE/DEBUG/INFO/WARN/ERROR/
+-- FATAL/UNKNOWN, so at most a handful of rows), kept current by the two
+-- triggers just below rather than requiring a `COUNT(*)` over log_records
+-- to know how selective a `severities=` filter actually is. See
+-- ensure_severity_counts_backfilled() below for the full root-cause/
+-- evidence writeup (a real logscan.log from Gal's machine caught
+-- timestamps_for_volume(severities=('ERROR','FATAL')) taking 1625.824s --
+-- SUM(cnt) FROM severity_counts is what lets those two methods tell,
+-- cheaply, whether the requested severities are rare enough that scanning
+-- log_records via idx_log_records_severity beats walking
+-- idx_log_records_timestamp to the very end looking for matches that
+-- barely exist). Same "brand-new table/trigger costs nothing regardless
+-- of log_records size" reasoning as source_counts just above -- safe to
+-- create unconditionally, every connect() call, at any database size.
+CREATE TABLE IF NOT EXISTS severity_counts (
+    severity TEXT PRIMARY KEY,
+    cnt      INTEGER NOT NULL DEFAULT 0
+);
+
+-- No AFTER UPDATE trigger: nothing in this codebase ever UPDATEs
+-- log_records.severity once a row is stored (confirmed by inspection,
+-- same check as source_counts's own comment above), so INSERT/DELETE are
+-- the only two events that can ever change a severity's count.
+CREATE TRIGGER IF NOT EXISTS log_records_severity_count_ai AFTER INSERT ON log_records BEGIN
+    INSERT INTO severity_counts (severity, cnt) VALUES (new.severity, 1)
+        ON CONFLICT(severity) DO UPDATE SET cnt = cnt + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS log_records_severity_count_ad AFTER DELETE ON log_records BEGIN
+    UPDATE severity_counts SET cnt = cnt - 1 WHERE severity = old.severity;
 END;
 
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -980,6 +1015,84 @@ def ensure_source_counts_backfilled(conn: sqlite3.Connection) -> None:
     conn.commit()
     elapsed = time.perf_counter() - started
     logger.warning("ensure_source_counts_backfilled: backfilled source_counts in %.3fs", elapsed)
+
+
+def ensure_severity_counts_backfilled(conn: sqlite3.Connection) -> None:
+    """One-time backfill for `severity_counts` (see `_DDL`'s `CREATE TABLE
+    IF NOT EXISTS severity_counts` and its two AFTER INSERT/DELETE
+    triggers, just above `source_counts`'s block in `_DDL`) -- populates
+    counts for rows that were already stored before this table existed.
+    Exact same shape/reasoning as `ensure_source_counts_backfilled()`
+    just above -- see that function's own docstring for the general
+    pattern this mirrors.
+
+    v4.9.139 (2026-09-06, real evidence from Gal's own logscan.log):
+    `timestamps_for_volume(severities=('ERROR', 'FATAL'))` -- Dashboard's
+    "error rate" widget -- took **1625.824s** (27+ minutes) to return only
+    15,666 rows, `truncated=False`. A separate call with no severity
+    filter took 1431.920s for 200,000 rows, `truncated=True`, in the same
+    session. Root cause, confirmed with a synthetic repro (not guessed):
+    both `timestamps_for_volume()` and `records_for_detection()` build
+    `... WHERE severity IN (?, ?) AND is_timestamp_fallback = 0 AND
+    is_own_log = 0 ORDER BY timestamp DESC LIMIT ?` -- and SQLite's query
+    planner, with no statistics telling it how rare ERROR/FATAL rows
+    actually are relative to the whole table, chose `idx_log_records_
+    timestamp` (satisfies the ORDER BY without a separate sort) over
+    `idx_log_records_severity` every time, in both branches. That's the
+    right choice when the requested severities are common (a repro at 2M
+    rows: filtering for the 90%-common value took 0.687s via the
+    timestamp index, vs. 1.574s if forced onto the severity index instead
+    -- forcing would have made that case WORSE). It's the wrong choice by
+    orders of magnitude when the requested severities are rare, exactly
+    Gal's real case (ERROR/FATAL are a small fraction of his mostly-INFO
+    HDFS import): the same 2M-row repro, filtering for a 3%-common value,
+    took 3.617s via the timestamp index (walking the WHOLE table since
+    matches never reach the requested LIMIT) vs. 0.192s forced onto the
+    severity index -- a ~19x win, and one that gets proportionally WORSE
+    as the table grows, exactly matching Gal's real 1625s figure at his
+    real multi-million-row scale. `bench_detection_query_scale.py`
+    (US-84, 2026-09-03) already benchmarked this exact query shape and
+    found it "plateaus" fine -- but that benchmark's synthetic severity
+    mix was 20% ERROR+FATAL, never below `DETECTION_MAX_RECORDS`'s own
+    limit as a fraction of the table; it never exercised the low-
+    selectivity regime a real, mature, mostly-non-error database
+    eventually reaches, so it didn't miss a bug that was already visible,
+    it tested a genuinely different regime.
+
+    Fix: `severity_counts` (this table) lets both call sites cheaply
+    compare the requested severities' real matching-row count against the
+    query's own `limit`/the table's total row count (`SUM(cnt) FROM
+    severity_counts` for the total -- every row has exactly one non-NULL
+    `severity`, so this is exactly `COUNT(*) FROM log_records` without
+    paying for a full-table scan to compute it), and choose whichever
+    plan (`INDEXED BY idx_log_records_severity` + an explicit sort over
+    the small matching set, vs. the plain timestamp-index walk) is
+    predicted cheaper -- see `_should_force_severity_index()` in
+    `search_service.py` for the exact formula and reasoning. This function
+    is only the one-time migration piece for a database that already had
+    rows before this table did -- same `schema_meta`-marker-guarded,
+    run-once-then-never-again idiom, called from inside
+    `timestamps_for_volume()`/`records_for_detection()` themselves so
+    every real caller is covered automatically, same placement style as
+    `ensure_source_counts_backfilled()`."""
+    backfilled = conn.execute(
+        "SELECT 1 FROM schema_meta WHERE key = 'severity_counts_backfilled'"
+    ).fetchone()
+    if backfilled is not None:
+        return
+    started = time.perf_counter()
+    # DELETE first for the same crash-safety reason as
+    # ensure_source_counts_backfilled()'s own DELETE -- see that comment.
+    conn.execute("DELETE FROM severity_counts")
+    conn.execute(
+        "INSERT INTO severity_counts (severity, cnt) SELECT severity, COUNT(*) FROM log_records GROUP BY severity"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('severity_counts_backfilled', '1')"
+    )
+    conn.commit()
+    elapsed = time.perf_counter() - started
+    logger.warning("ensure_severity_counts_backfilled: backfilled severity_counts in %.3fs", elapsed)
 
 
 def ensure_timestamp_fallback_index(conn: sqlite3.Connection) -> None:

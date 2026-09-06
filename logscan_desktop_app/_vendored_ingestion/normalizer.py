@@ -1329,6 +1329,22 @@ class Normalizer:
             if component:
                 raw_message = f"[{component}] {header.get('message')}"
 
+        if record.format == "awsctd_api_call_sequence":
+            # awsctd_api_call_sequence (parsers.py, US-92): this format
+            # has no free-text message field at all -- the default
+            # `raw_message = event.raw_text` fallback above would show
+            # the raw API-call-ID sequence verbatim (10-1,000 space-
+            # separated integers), exactly the wall-of-numbers Message
+            # column Gal's screenshot showed. The `label` group (e.g.
+            # `AllMalwarePlusClean2/400_6_7465`) is the only real,
+            # scannable content this format has, so it becomes the
+            # message; the raw integer sequence stays available
+            # unchanged via `raw_line`/the row detail view, same
+            # "nothing is lost, just not duplicated into Message" choice
+            # already made for zeek_modbus_data_row/proxifier_process_event
+            # above.
+            raw_message = header.get("label")
+
         if record.format == "proxifier_status_line" and header.get("message") is None:
             # proxifier_status_line (parsers.py, US-87): the
             # "(Automatic DNS mode detection) ..." branch has no
@@ -2470,6 +2486,36 @@ class Normalizer:
             ):
                 severity = Severity.WARN
             else:
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "awsctd_api_call_sequence":
+            # awsctd_api_call_sequence (parsers.py, US-92): unlike every
+            # other format above, this one has NO signal of any kind in
+            # the row content itself -- confirmed against both complete
+            # uploaded files (see parsers.py's own comment and
+            # claude/us-92-awsctd-log-format-notes.md for the full
+            # investigation): the label's 4 "origin" values are just
+            # which dataset export file a row came from (not a clean/
+            # malicious flag -- they mix across both a "_normal"-named
+            # and an unlabeled file in similar proportions), and the
+            # label's middle number is a per-class sample-count stratum,
+            # not a severity flag either. Confirmed directly with Gal
+            # (AskUserQuestion, 2026-09-06, "Filename-based") before
+            # writing this: the only real signal available at all is the
+            # SOURCE FILENAME he already names his own exported files
+            # with ("_normal"/"_abnormal"). "abnormal" checked before
+            # "normal" so a filename containing both (unlikely, but
+            # possible, e.g. a hypothetical "not_normal") is never
+            # misread as benign just because "normal" also appears in it
+            # -- "abnormal" is the more specific, more alarming claim, so
+            # it wins ties. Any other filename (no normal/abnormal hint
+            # at all) stays UNKNOWN, same as today -- guessing beyond
+            # real evidence here would fabricate a finding this format
+            # has no way to actually support.
+            filename = os.path.basename(event.file_path or "").lower()
+            if "abnormal" in filename:
+                severity = Severity.WARN
+            elif "normal" in filename:
                 severity = Severity.INFO
 
         if severity is Severity.UNKNOWN and record.format == "proxifier_status_line":

@@ -63,6 +63,7 @@ distinction.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -83,6 +84,7 @@ from logscan_desktop_app._vendored_storage.schema import (
     ensure_query_planner_stats,
     ensure_own_log_index,
     ensure_reference_file_index,
+    ensure_severity_counts_backfilled,
     ensure_source_counts_backfilled,
     ensure_source_timestamp_index,
     ensure_timestamp_fallback_index,
@@ -257,6 +259,60 @@ MAX_RESULTS = 2000
 # in their subtitle so "have we seen everything?" always has an honest
 # answer on screen.
 DETECTION_MAX_RECORDS = 200_000
+
+
+def _should_force_severity_index(
+    conn: sqlite3.Connection, severities: Sequence[str], limit: int
+) -> bool:
+    """Decides, for `records_for_detection()`/`timestamps_for_volume()`'s
+    `severity IN (...)` branch, whether to force SQLite onto
+    `idx_log_records_severity` (via an `INDEXED BY` hint) instead of
+    letting the planner default to `idx_log_records_timestamp`.
+
+    v4.9.139 (2026-09-06, real evidence): Gal's real logscan.log caught
+    `timestamps_for_volume(severities=('ERROR', 'FATAL'))` taking
+    1625.824s to return 15,666 rows (truncated=False -- it walked the
+    ENTIRE table). With no supporting statistics, SQLite's planner always
+    picked `idx_log_records_timestamp` for this query shape (it already
+    satisfies `ORDER BY timestamp DESC`, avoiding a separate sort) --
+    the right choice when the requested severities are common, but
+    catastrophic when they're rare: the scan has to keep walking, in
+    timestamp order, past every non-matching row, until it either
+    gathers `limit` matches or exhausts the table. See
+    `ensure_severity_counts_backfilled()` in schema.py for the full
+    derivation and the synthetic repro numbers this formula is based on.
+
+    Cost model (both estimates are in "rows touched", the dominant cost
+    for either plan): walking `idx_log_records_timestamp` costs roughly
+    `total * (limit / matching)`, capped at `total`, since matches are
+    assumed roughly uniformly distributed across timestamp order; forcing
+    `idx_log_records_severity` costs roughly `matching` (every matching
+    row has to be fetched and sorted, since that index doesn't provide
+    `ORDER BY timestamp` for free). Forcing wins whenever `matching <
+    sqrt(total * limit)` -- the crossover point where those two estimates
+    are equal. `matching`/`total` come from `severity_counts`, itself
+    O(distinct severities) to read (typically fewer than 10 rows)
+    regardless of how large `log_records` is, the same trick
+    `top_sources()` already relies on for `source_counts`.
+
+    Deliberately conservative at the edges: if either count comes back 0
+    (no matching rows at all, or an empty/not-yet-backfilled table),
+    forcing is always at least as cheap as not forcing, so this returns
+    True rather than dividing by zero."""
+    ensure_severity_counts_backfilled(conn)
+    placeholders = ",".join("?" for _ in severities)
+    row = conn.execute(
+        "SELECT "
+        f"(SELECT COALESCE(SUM(cnt), 0) FROM severity_counts WHERE severity IN ({placeholders})) AS matching, "
+        "(SELECT COALESCE(SUM(cnt), 0) FROM severity_counts) AS total",
+        list(severities),
+    ).fetchone()
+    matching = row["matching"]
+    total = row["total"]
+    if matching <= 0 or total <= 0:
+        return True
+    return matching < math.sqrt(total * max(limit, 1))
+
 
 # Minimum newly-inserted records in one add_records() call before it's
 # worth spending a WAL checkpoint on (v4.9.3, 2026-08-13 -- see
@@ -1533,8 +1589,18 @@ class SearchService:
         ensure_own_log_index(self.store.connection)
         if severities:
             placeholders = ",".join("?" for _ in severities)
+            # v4.9.139: force idx_log_records_severity when the requested
+            # severities are rare enough that walking idx_log_records_
+            # timestamp to the end looking for them would be far more
+            # expensive -- see _should_force_severity_index()'s own
+            # docstring for the real-world evidence/cost model.
+            indexed_by = (
+                "INDEXED BY idx_log_records_severity "
+                if _should_force_severity_index(self.store.connection, severities, limit)
+                else ""
+            )
             sql = (
-                f"SELECT * FROM log_records WHERE severity IN ({placeholders}) "
+                f"SELECT * FROM log_records {indexed_by}WHERE severity IN ({placeholders}) "
                 "AND is_timestamp_fallback = 0 AND is_own_log = 0 ORDER BY timestamp DESC LIMIT ?"
             )
             params: List[Any] = list(severities) + [limit + 1]
@@ -1622,8 +1688,17 @@ class SearchService:
         ensure_own_log_index(self.store.connection)
         if severities:
             placeholders = ",".join("?" for _ in severities)
+            # v4.9.139: same forced-index decision as
+            # records_for_detection()'s identical severity branch -- see
+            # _should_force_severity_index()'s docstring for the real
+            # 1625.824s incident this fixes and the cost model behind it.
+            indexed_by = (
+                "INDEXED BY idx_log_records_severity "
+                if _should_force_severity_index(self.store.connection, severities, limit)
+                else ""
+            )
             sql = (
-                f"SELECT timestamp FROM log_records WHERE severity IN ({placeholders}) "
+                f"SELECT timestamp FROM log_records {indexed_by}WHERE severity IN ({placeholders}) "
                 "AND is_timestamp_fallback = 0 AND is_own_log = 0 ORDER BY timestamp DESC LIMIT ?"
             )
             params: List[Any] = list(severities) + [limit + 1]
