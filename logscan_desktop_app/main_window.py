@@ -21,7 +21,7 @@ section for how this is checked.
 
 from typing import Dict, Optional
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,7 +46,7 @@ from logscan_desktop_app.search_service import SearchService
 from logscan_desktop_app.startup_detection_worker import StartupDetectionWorker
 from logscan_desktop_app.views.add_logs_view import AddLogsView
 from logscan_desktop_app.views.alerts_view import AlertsView
-from logscan_desktop_app.views.dashboard_view import DashboardView
+from logscan_desktop_app.views.dashboard_view import _LOADING_MESSAGE, DashboardView
 from logscan_desktop_app.views.explorer_view import ExplorerView
 from logscan_desktop_app.views.issues_view import IssuesView
 
@@ -83,6 +83,31 @@ NAV_ITEMS = [
     ("alerts", "nav-alerts", f"{_NAV_BADGE_PREFIX['alerts']} ({ACTIVE_ALERT_COUNT})"),
     ("add-logs", "nav-add-logs", f"\U0001F4C1  Add Logs"),
 ]
+
+
+def _make_loading_placeholder(text: str) -> QWidget:
+    """v4.9.140 (AC per Gal: "the missing data from sqlite after app ui is
+    restarting ... all the imports are gone while they have been
+    imported"): stand-in for Issues/Alert Center during MainWindow's lazy
+    startup window (see `__init__`'s `lazy` docstring), replacing a bare
+    `QWidget()` -- correct in that it never showed fabricated data, but a
+    totally blank page with zero indication anything is still loading
+    looks exactly like "there's nothing here" to someone who doesn't know
+    `StartupDetectionWorker` is still computing in the background. Real
+    evidence this window can be long, not instant, on a large database:
+    a fresh logscan.log from Gal showed the worker's own
+    `ensure_context_lines_index` bootstrap step alone taking 362.044s,
+    with no "StartupDetectionWorker: computed ..." completion line
+    anywhere in a 7+-minute capture -- see dashboard_view.py's
+    `_LOADING_MESSAGE` (reused here, same wording) for the full writeup
+    and claude/v4.9.140-startup-loading-state-notes.md."""
+    widget = QWidget()
+    layout = QVBoxLayout(widget)
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    layout.addWidget(label)
+    return widget
 
 
 class MainWindow(QMainWindow):
@@ -271,6 +296,23 @@ class MainWindow(QMainWindow):
             sidebar_layout.addWidget(button)
             self.nav_buttons[nav_key] = button
 
+        if lazy:
+            # v4.9.140: NAV_ITEMS bakes TOTAL_ISSUE_COUNT/ACTIVE_ALERT_COUNT
+            # (US-13's fixed sample numbers) into these two buttons' very
+            # first label -- correct for the non-lazy path (tests), where
+            # `_wire_nav_badge()` overwrites it with the real count before
+            # this window is ever shown to anyone. In lazy mode (every real
+            # launch, see main.py) that overwrite doesn't happen until
+            # `StartupDetectionWorker` finishes, which real evidence shows
+            # can now take several minutes on a large database (see
+            # `_make_loading_placeholder()`'s own comment) -- so these fake
+            # counts would otherwise sit on the sidebar, looking like real
+            # numbers, for that whole window. Blank the count out (not a
+            # different fake number) until the real one is known.
+            for nav_key in ("issues", "alerts"):
+                self._nav_full_labels[nav_key] = _NAV_BADGE_PREFIX[nav_key]
+                self._apply_nav_button_text(nav_key)
+
         sidebar_layout.addStretch(1)
         body_layout.addWidget(self.sidebar)
 
@@ -312,10 +354,14 @@ class MainWindow(QMainWindow):
             # after the window is shown. See __init__'s `lazy` docstring
             # above for the full writeup.
             self._views = {
-                "dashboard": DashboardView(),
+                # v4.9.140: `initial_loading=True` -- see DashboardView's
+                # own docstring/`_LOADING_MESSAGE` for why this placeholder
+                # needs to be visually distinct from both real data AND
+                # US-13's fixed empty-database sample.
+                "dashboard": DashboardView(initial_loading=True),
                 "explorer": QWidget(),
-                "issues": QWidget(),
-                "alerts": QWidget(),
+                "issues": _make_loading_placeholder(_LOADING_MESSAGE),
+                "alerts": _make_loading_placeholder(_LOADING_MESSAGE),
                 "add-logs": AddLogsView(store=self.ingested_store, search_service=self.search_service),
             }
         else:

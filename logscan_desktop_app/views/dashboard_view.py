@@ -98,13 +98,47 @@ NavigateCallback = Callable[[str, Optional[dict]], None]
 # fragile; storing it directly on the QListWidgetItem is not).
 _SOURCE_ITEM_ROLE = Qt.ItemDataRole.UserRole
 
+# v4.9.140 (AC per Gal: "the missing data from sqlite after app ui is
+# restarting or closed and then open and all the imports are gone while
+# they have been imported"): investigated against two fresh, real
+# logscan.log captures from exactly this scenario -- confirmed the SQLite
+# data was never actually touched (`distinct_sources: 15205 sources`
+# right after the restart, and every previously-imported file still
+# recognized as "already-imported, unchanged" by its content hash) -- but
+# `StartupDetectionWorker` (main_window.py's lazy-startup background
+# thread that computes Issues/Alert Center/Dashboard's real numbers) was
+# STILL running 7+ minutes after that restart in Gal's own log (its own
+# `ensure_context_lines_index` bootstrap step alone took 362.044s on his
+# now ~9M+-record database), with no "StartupDetectionWorker: computed
+# ..." completion line anywhere in the whole capture. Gal's own
+# navigation log shows him opening Dashboard (the default view) right
+# after restart, leaving after ~2s, then checking it again ~2 minutes
+# later and leaving again just as fast -- exactly what you'd expect from
+# someone looking at a page that still shows US-13's fixed placeholder
+# sample (Top Issues/Active Alerts populated with fabricated-looking
+# numbers, no subtitle, no "loading" wording anywhere) and concluding
+# their real data is gone, when it's actually just not rendered yet.
+# `initial_loading` (below) distinguishes THIS specific case -- the lazy
+# pre-swap window on an app that already has real data -- from the
+# genuinely-empty-database placeholder (US-13/US-15's original, correct,
+# disclosed "preview with sample data" design, unchanged): see
+# `_render_placeholder()`'s own branch and
+# claude/v4.9.140-startup-loading-state-notes.md for the full writeup.
+_LOADING_MESSAGE = (
+    "Loading your dashboard… this can take a few minutes on a large "
+    "database. Your imported logs are safe -- nothing has been lost."
+)
+
 
 class DashboardView(QWidget):
     """Placeholder mode (no detection_service, or nothing ingested yet):
-    the same fixed US-13 sample as always. Real mode: five live widgets
-    over whatever's actually been ingested, refreshed automatically on
-    every `IngestedStore.resultsChanged` (new file finishes storing),
-    same as Explorer/Issues/Alerts."""
+    the same fixed US-13 sample as always -- UNLESS `initial_loading=True`
+    (v4.9.140), which means real data almost certainly exists already and
+    just hasn't been fetched yet (see `_LOADING_MESSAGE`'s own comment
+    above), so a neutral loading state is shown instead of the sample.
+    Real mode: five live widgets over whatever's actually been ingested,
+    refreshed automatically on every `IngestedStore.resultsChanged` (new
+    file finishes storing), same as Explorer/Issues/Alerts."""
 
     def __init__(
         self,
@@ -118,12 +152,22 @@ class DashboardView(QWidget):
         initial_top_sources: Optional[List[Tuple[str, int]]] = None,
         initial_volume: Optional[Tuple[List[str], bool]] = None,
         initial_error_volume: Optional[Tuple[List[str], bool]] = None,
+        initial_loading: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("view-dashboard")
         self._search_service = search_service
         self._detection_service = detection_service
         self._on_navigate = on_navigate
+        # v4.9.140: only ever True at the one lazy-placeholder call site in
+        # main_window.py (`DashboardView(initial_loading=True)`) -- see
+        # `_LOADING_MESSAGE`'s own comment above for why this needs to be
+        # its own explicit flag rather than being inferred from
+        # `search_service is None` (that's also true for a hypothetical
+        # future no-args caller, and inferring intent from absence is
+        # exactly the kind of guess this project's "never fabricate"
+        # discipline avoids -- an explicit flag says what's actually true).
+        self._initial_loading = initial_loading
         # Seeds consumed exactly once on the first real `_rebuild()` --
         # see module docstring and IssuesView's `initial_ranked` for why.
         self._seed_ranked = initial_ranked
@@ -504,13 +548,28 @@ class DashboardView(QWidget):
 
     def _render_placeholder(self) -> None:
         self.title.setText("Overview Dashboard")
+        self.volume_histogram.set_buckets([])
+        self.error_histogram.set_buckets([])
+        self.top_sources_list.clear()
+
+        if self._initial_loading:
+            # v4.9.140: real data almost certainly already exists (this is
+            # the lazy pre-swap window, not a fresh install) -- show that
+            # honestly instead of US-13's fixed sample, which looked
+            # exactly like "your real data is gone" to Gal on a restart
+            # where the background computation legitimately took several
+            # minutes. See _LOADING_MESSAGE's own comment for the evidence.
+            self.subtitle.setText(_LOADING_MESSAGE)
+            self.subtitle.setVisible(True)
+            self.top_issues_list.clear()
+            self.active_alerts_list.clear()
+            return
+
         # US-91: placeholder mode has no real truncation concept -- nothing
         # functional to show here, so the subtitle stays empty/hidden
         # rather than carrying a generic descriptive sentence.
         self.subtitle.setText("")
         self.subtitle.setVisible(False)
-        self.volume_histogram.set_buckets([])
-        self.error_histogram.set_buckets([])
 
         self.top_issues_list.clear()
         for issue in TOP_ISSUES:
@@ -519,8 +578,6 @@ class DashboardView(QWidget):
             item.setSizeHint(row.sizeHint())
             self.top_issues_list.addItem(item)
             self.top_issues_list.setItemWidget(item, row)
-
-        self.top_sources_list.clear()
 
         self.active_alerts_list.clear()
         for alert in ACTIVE_ALERTS:

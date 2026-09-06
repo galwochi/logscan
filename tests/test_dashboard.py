@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from logscan_desktop_app.ingest_pipeline import ingest_file
 from logscan_desktop_app.main_window import MainWindow
 from logscan_desktop_app.sample_data import ACTIVE_ALERTS, TOP_ISSUES
+from logscan_desktop_app.views.dashboard_view import _LOADING_MESSAGE, DashboardView
 
 _SOURCE_ITEM_ROLE = Qt.ItemDataRole.UserRole
 
@@ -61,6 +62,44 @@ def test_dashboard_shows_placeholder_sample_before_any_data(qtbot):
     # US-91 (2026-09-04): the generic descriptive/placeholder subtitle
     # sentence was removed -- placeholder mode now shows nothing here at
     # all (no functional truncation warning applies with no data yet).
+    assert dashboard.subtitle.text() == ""
+    assert dashboard.subtitle.isHidden()
+
+
+# ==== v4.9.140: initial_loading mode (AC per Gal: "the missing data from
+# sqlite after app ui is restarting or closed and then open and all the
+# imports are gone while they have been imported" -- real evidence
+# confirmed this was never actual data loss, see dashboard_view.py's
+# _LOADING_MESSAGE comment for the full root-cause writeup) ====
+
+def test_initial_loading_mode_shows_loading_message_not_fake_sample(qtbot):
+    """`initial_loading=True` (only ever passed by main_window.py's lazy
+    placeholder construction) must NOT show US-13's fixed sample -- that's
+    exactly what looked like "my real data is gone" to Gal on a restart
+    where the real background computation was still legitimately running
+    minutes later."""
+    dashboard = DashboardView(initial_loading=True)
+    qtbot.addWidget(dashboard)
+
+    assert dashboard.top_issues_list.count() == 0
+    assert dashboard.active_alerts_list.count() == 0
+    assert dashboard.top_sources_list.count() == 0
+    assert dashboard.volume_histogram._buckets == []
+    assert dashboard.error_histogram._buckets == []
+    assert dashboard.subtitle.text() == _LOADING_MESSAGE
+    assert not dashboard.subtitle.isHidden()
+
+
+def test_initial_loading_mode_is_opt_in_only(qtbot):
+    """Every existing caller (every other test in this file, and
+    main_window.py's own three non-lazy-placeholder DashboardView(...)
+    call sites) omits `initial_loading` entirely -- it must default to
+    the original, unchanged US-13 sample-placeholder behavior."""
+    dashboard = DashboardView()
+    qtbot.addWidget(dashboard)
+
+    assert dashboard.top_issues_list.count() == len(TOP_ISSUES)
+    assert dashboard.active_alerts_list.count() == len(ACTIVE_ALERTS)
     assert dashboard.subtitle.text() == ""
     assert dashboard.subtitle.isHidden()
 

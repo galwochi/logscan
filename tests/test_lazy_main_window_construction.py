@@ -36,12 +36,13 @@ Run with: python -m pytest tests/test_lazy_main_window_construction.py -v
 
 from datetime import datetime
 
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QLabel, QWidget
 
 from logscan_desktop_app.ingest_pipeline import ingest_file
 from logscan_desktop_app.main_window import MainWindow
 from logscan_desktop_app.search_service import SearchService
 from logscan_desktop_app.views.alerts_view import AlertsView
+from logscan_desktop_app.views.dashboard_view import _LOADING_MESSAGE
 from logscan_desktop_app.views.explorer_view import ExplorerView
 from logscan_desktop_app.views.issues_view import IssuesView
 
@@ -183,6 +184,46 @@ def test_navigating_to_a_still_placeholder_view_before_the_swap_does_not_crash(q
         "the swap should re-select the real view since the placeholder "
         "that got replaced was the one actually on screen"
     )
+
+
+def test_lazy_placeholders_show_loading_not_fake_data(qtbot, tmp_path):
+    """v4.9.140 (AC per Gal: "the missing data from sqlite after app ui is
+    restarting or closed and then open and all the imports are gone while
+    they have been imported"): real logscan.log evidence showed
+    StartupDetectionWorker still running 7-10+ minutes after a restart on
+    Gal's large database, with Dashboard/Issues/Alert Center all still on
+    their lazy placeholders the entire time. Before this fix, Dashboard's
+    placeholder showed US-13's fixed, fabricated-looking Top Issues/Active
+    Alerts sample and the sidebar showed fake Issues/Alert Center counts
+    baked into NAV_ITEMS -- exactly what a real restart with real data
+    already ingested would NOT want to show, since it reads as "your data
+    is gone/reset" rather than "still loading". This test locks in the
+    honest alternative: no fake numbers anywhere during that window."""
+    db_path = str(tmp_path / "lazy_loading.db")
+    win = MainWindow(db_path=db_path, lazy=True)
+    qtbot.addWidget(win)
+
+    dashboard = win._views["dashboard"]
+    assert dashboard.top_issues_list.count() == 0
+    assert dashboard.active_alerts_list.count() == 0
+    assert dashboard.subtitle.text() == _LOADING_MESSAGE
+    assert not dashboard.subtitle.isHidden()
+
+    issues_placeholder = win._views["issues"]
+    alerts_placeholder = win._views["alerts"]
+    assert type(issues_placeholder) is QWidget
+    assert type(alerts_placeholder) is QWidget
+    issues_label = issues_placeholder.findChild(QLabel)
+    alerts_label = alerts_placeholder.findChild(QLabel)
+    assert issues_label is not None and issues_label.text() == _LOADING_MESSAGE
+    assert alerts_label is not None and alerts_label.text() == _LOADING_MESSAGE
+
+    # NAV_ITEMS bakes TOTAL_ISSUE_COUNT/ACTIVE_ALERT_COUNT (US-13's fixed
+    # sample numbers) into these two buttons' construction-time label --
+    # must be blanked out (no count at all) during the lazy window, not
+    # replaced with a different fake number.
+    assert win.nav_buttons["issues"].text() == "\U0001F41E  Issues"
+    assert win.nav_buttons["alerts"].text() == "\U0001F514  Alert Center"
 
 
 def test_finish_lazy_construction_is_not_called_for_non_lazy_windows(qtbot, tmp_path):
