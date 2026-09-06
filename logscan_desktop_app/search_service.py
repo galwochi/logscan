@@ -74,7 +74,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from logscan_desktop_app._vendored_query.ast_nodes import And, Field, Not, Or, Text
+from logscan_desktop_app._vendored_query.ast_nodes import And, Field, FieldIn, Not, Or, Text
 from logscan_desktop_app._vendored_query.compiler import _compile_field, compile_ast
 from logscan_desktop_app._vendored_query.errors import QueryError
 from logscan_desktop_app._vendored_query.parser import parse as parse_query
@@ -3169,10 +3169,41 @@ class SearchService:
 
 
 def _or_field(name: str, values: Sequence[str]):
-    node = Field(name, values[0])
-    for value in values[1:]:
-        node = Or(node, Field(name, value))
-    return node
+    # v4.9.142 (real bug: "parser stack overflow", per Gal's own logscan.log
+    # -- Explorer's Source picker had 106 of 115 sources checked). This used
+    # to build a manually left-nested `Or(Or(Or(Field, Field), Field), ...)`
+    # chain -- one nested `Or` per EXTRA value beyond the first -- which
+    # compiler.py's `compile_ast()` renders as `((...(source = ? OR
+    # source = ?)...) OR source = ?)`: N-1 levels of nested parens for N
+    # values. Confirmed directly (a standalone sqlite3 repro against an
+    # in-memory db, no app code involved) that this exact shape hits
+    # SQLite's own parser stack overflow somewhere between 80 and 90
+    # chained/nested OR terms -- comfortably below the 106 sources Gal's
+    # real database already had, and only getting worse as more sources
+    # get imported over time (this filter only ever grows, never shrinks,
+    # unless Gal manually unchecks sources). `_bounded_count()` always
+    # compiles and runs the FULL where_sql (including this clause) even
+    # when the row-fetch half takes the smarter `_per_source_bounded_
+    # search()` path (see that call site's own comment) -- so every single
+    # search failed identically the instant enough sources were selected,
+    # exactly matching Gal's log showing this error on every subsequent
+    # search after that filter state was reached, not just once.
+    #
+    # Fix: build a single `FieldIn(name, values)` node instead -- this
+    # already exists (US-23, `severity:(A,B,C)` free-text syntax) and
+    # compiles to one flat `lr.<name> IN (?, ?, ..., ?)` clause via
+    # compiler.py's `_compile_field_in()`, with no nesting at all
+    # regardless of how many values -- confirmed via the same standalone
+    # repro that this handles thousands of values with no error. Logically
+    # identical to the old Or-chain (an exact-match column against a list
+    # of allowed values), just compiled as a list instead of a binary tree.
+    # Safe with respect to the existing `_severity_or_chain_values()`/
+    # `_severity_or_text_chain()` UNION-rewrite detection (search_service.py,
+    # further up): both are explicitly gated `and not severities and not
+    # sources`, i.e. they already never look at this function's output --
+    # only at the free-text `query_text` AST built by `parse_query()`,
+    # which is untouched by this change.
+    return FieldIn(name, tuple(values))
 
 
 def _severity_or_chain_values(node) -> Optional[List[str]]:

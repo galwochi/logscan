@@ -3911,3 +3911,57 @@ def test_union_rewrite_severity_n_a_branch_is_indexed_on_the_very_first_search(t
     assert "search" in plan_text and "scan" not in plan_text, (
         f"expected an indexed SEARCH on the is_reference_file branch, got: {plan_text}"
     )
+
+
+# ==== v4.9.142: many-sources-selected "parser stack overflow" (real bug,
+# Gal's own logscan.log) ====
+
+def test_search_with_many_selected_sources_does_not_overflow_sqlite_parser(tmp_path):
+    """Reproduces Gal's exact real bug: his logscan.log showed EVERY
+    `search()` call failing with `sqlite3.OperationalError: parser stack
+    overflow` inside `_bounded_count()`, at a moment his Log Explorer
+    screenshot showed "106 of 115 selected" in the Source picker.
+
+    Root cause, confirmed with a standalone sqlite3 repro (no app code
+    involved): `_or_field()` used to build a manually left-nested
+    `Or(Or(Or(Field, Field), Field), ...)` chain, one nested `Or` per
+    extra selected source -- compiler.py's `compile_ast()` renders that as
+    `((...(source = ? OR source = ?)...) OR source = ?)`, N-1 levels of
+    nested parens for N sources. The standalone repro showed this exact
+    shape starts failing with SQLite's own parser stack overflow somewhere
+    between 80 and 90 nested terms -- comfortably below the 106 real
+    sources Gal's database already had, and this filter only ever grows
+    over time as more sources get imported, never shrinks on its own.
+
+    Fixed by having `_or_field()` build a single `FieldIn(name, values)`
+    node instead (the same AST node US-23's `severity:(A,B,C)` free-text
+    syntax already uses), which compiles to one flat
+    `lr.source IN (?, ?, ..., ?)` clause with no nesting at all, regardless
+    of how many values.
+
+    Uses 150 distinct sources (comfortably past the ~80-90 real failure
+    threshold, not just past 106) so this test would have failed loudly
+    with the exact real error before the fix, and passes with the exact
+    real record set correctly returned after it."""
+    from datetime import datetime, timezone
+
+    service = SearchService(db_path=str(tmp_path / "many_sources.db"))
+    n_sources = 150
+    base = datetime(2026, 8, 11, 9, 0, 0, tzinfo=timezone.utc)
+    all_source_names = [f"source_{i}.log" for i in range(n_sources)]
+    for i, name in enumerate(all_source_names):
+        _insert_many_fake(service, name, 1, i, base, f"src{i}")
+
+    # Every source selected (the real, worst-case shape of Gal's own
+    # screenshot) -- must not raise, and must find every real row.
+    result = service.search(sources=all_source_names, limit=2000)
+    assert result.total_matches == n_sources
+    assert len(result.records) == n_sources
+    assert {r["source"] for r in result.records} == set(all_source_names)
+
+    # A narrower selection (not literally every source) must still
+    # correctly filter to only the selected ones.
+    subset = all_source_names[:120]
+    result = service.search(sources=subset, limit=2000)
+    assert result.total_matches == len(subset)
+    assert {r["source"] for r in result.records} == set(subset)
