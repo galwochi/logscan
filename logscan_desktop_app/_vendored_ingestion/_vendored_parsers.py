@@ -2782,6 +2782,132 @@ LOG_FORMATS.extend([
         r"(?P<message>.*)$")),
 ])
 
+# US-95 through US-98 (2026-09-06). Gal uploaded 5 structured, columnar CSV
+# security/network log files (Virtualization, Switch Log, Proxy Server x2
+# -- byte-identical duplicates, Operating System, Network Security
+# Appliances) and asked "please run a check on the attached log files and
+# let me know if we are parsing them correctly." `ingest_file()` on every
+# one showed 100% of lines (including the header row itself) landing in
+# the generic `unrecognized` bucket, all tagged `reference_file` -- this
+# app's existing CSV-bundle support (`csv_bundle_ingest.py`, US-38) only
+# ever activates for a specific 2-column "Vendor,Log Message" shape and
+# deliberately does not force-match any other CSV shape, so these 5 were
+# confirmed as genuinely new gaps, not a bug in that existing support.
+# Gal chose "all 5, one at a time" when asked how to proceed.
+#
+# All 4 new formats below share the same leading `timestamp,` field
+# (`%Y-%m-%d %H:%M:%S`, already a registered `_TIMESTAMP_FORMATS` entry --
+# no new timestamp format needed for any of them) and no embedded commas
+# or quoting anywhere in any of the 4 real files' real values (URLs,
+# hostnames, IPs, event names) -- confirmed directly against each
+# complete uploaded file, so plain regex field-splitting (this project's
+# established approach for every prior simple CSV-shaped format, e.g.
+# authentication_log_csv_row/pfsense_filterlog) is sufficient; no need
+# for real CSV quote/escape-aware parsing.
+#
+# Registration ORDER matters here and is deliberate: the two most
+# specific shapes (network_connection_csv_row: 7 fields; proxy_server_
+# csv_row: 5 fields, one of them a URL) are registered first, then
+# network_security_csv_row (4 fields, both middle fields IP-shaped), with
+# os_event_csv_row (4 fields, but its middle two fields are genuinely
+# unconstrained `[^,]+`/`.*` so it could otherwise swallow ANY other
+# 3-or-more-comma-field line with this same timestamp prefix) registered
+# LAST of the four. Confirmed directly with a standalone match-order
+# check against all 4 complete uploaded files before writing this: with
+# os_event_csv_row registered before network_security_csv_row, real
+# Network_Security_Appliances_logs.csv rows (`timestamp,ip,ip,ALLOW`)
+# were incorrectly swallowed by os_event_csv_row's permissive shape
+# instead of correctly matching network_security_csv_row -- reordering to
+# most-specific-first fixed it, with 0 cross-contamination in either
+# direction across all 4 real files once reordered this way.
+LOG_FORMATS.extend([
+    # US-95: virtualization_log.csv (117 real data lines) and
+    # switch_log_log.csv (81 real data lines) share this EXACT column
+    # layout, differing only in the final `Log Type` column's own value
+    # ("Virtualization" vs. "Switch Log") -- confirmed against both
+    # complete files, 0 exceptions in either. One shared format handles
+    # both (and generalizes to any other real "X Log" value sharing this
+    # layout) rather than two near-duplicate entries, by capturing
+    # `log_type` generically instead of hardcoding either value. No real
+    # severity signal exists anywhere in this data (Protocol/Log Type are
+    # categories, not an error/warning indicator) -- stays honestly
+    # UNKNOWN, not fabricated.
+    ("network_connection_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<source_ip>[\d.]+),"
+        r"(?P<dest_ip>[\d.]+),"
+        r"(?P<source_port>\d+),"
+        r"(?P<dest_port>\d+),"
+        r"(?P<protocol>[A-Za-z]+),"
+        r"(?P<log_type>[^,]+)$")),
+    # US-96: Proxy_Server_Logs_logs.csv (50 real data lines match; the
+    # file's real final line, `0,POST`, is a genuinely malformed/truncated
+    # row -- only 2 of the expected 5 fields -- confirmed real data
+    # corruption in the source, not something to force-match; it
+    # correctly falls through to `unrecognized` instead, same as this
+    # project's established handling of any other genuinely malformed
+    # line). Severity is derived from `status_code` using the standard,
+    # widely-documented HTTP status-code convention (RFC 7231 semantics,
+    # the same one virtually every web server's own access-log tooling
+    # uses): 2xx/3xx (success/redirect) -> INFO, 4xx (client error) ->
+    # WARN, 5xx (server error) -> ERROR -- see normalizer.py's own
+    # severity block for the exact mapping.
+    ("proxy_server_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<user_ip>[\d.]+),"
+        r"(?P<url>[^,]+),"
+        r"(?P<status_code>\d{3}),"
+        r"(?P<method>[A-Z]+)$")),
+    # US-98: Network_Security_Appliances_logs.csv (50 real data lines, 0
+    # exceptions). `action` is captured generically (not hardcoded to
+    # ALLOW/DENY) since only 2 values appear in this sample but other
+    # real appliance exports could use different action words. Severity
+    # mapping (deny-like -> WARN, allow-like -> INFO) mirrors this
+    # project's own existing pfsense_filterlog precedent exactly (block/
+    # reject -> WARN, pass -> INFO, normalizer.py) -- same reasoning, a
+    # firewall actively stopping traffic is worth a human's attention,
+    # routine allowed traffic is not.
+    ("network_security_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<source_ip>[\d.]+),"
+        r"(?P<dest_ip>[\d.]+),"
+        r"(?P<action>\w+)$")),
+    # US-97: Operating_System_Logs_logs.csv (50 real data lines, 0
+    # exceptions). Deliberately registered LAST of these 4 (see this
+    # block's own opening comment for why). `event` was originally
+    # written as a generic `[^,]+` capture (reasoning: other real OS
+    # event exports could use different words than this one sample's
+    # Error/Login/Logout/File Access) -- but the FULL regression suite
+    # caught a real collision this introduced: a fully generic `event`
+    # capture also matches OTHER, unrelated formats' own defensive
+    # "malformed/unexpected enum value" test lines that happen to share
+    # this same 4-comma-field/timestamp-prefix shape (e.g.
+    # authentication_log_csv_row's own synthetic
+    # `timestamp,User1,Fingerprint,Success`-shaped lines, deliberately
+    # testing that an unexpected auth_method value stays unrecognized --
+    # `os_event_csv_row`'s generic shape was incorrectly swallowing those
+    # instead). Fixed by tightening `event` to the actual closed set of
+    # real values confirmed against the complete uploaded file --
+    # consistent with how this codebase already handles this exact same
+    # ambiguity everywhere else (authentication_log_csv_row's own
+    # Password/SSH Key/Two-Factor and Success/Failure enums, pfsense's
+    # action enum, etc.): a real OS event log using a genuinely different
+    # event word (e.g. "Reboot") would fall through to `unrecognized`
+    # rather than being force-matched -- the same safe, conservative
+    # "don't guess beyond real evidence" precedent used throughout this
+    # file, not a regression from the original reasoning, just a
+    # correction once real evidence (the regression suite) showed the
+    # generic version was unsafe. Severity comes directly from this real,
+    # literal word already in the data (`event` containing "error",
+    # case-insensitive) -- everything else (Login/Logout/File Access) is
+    # the routine, expected case, so INFO.
+    ("os_event_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<hostname>[^,]+),"
+        r"(?P<event>Error|Login|Logout|File Access),"
+        r"(?P<message>.*)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""

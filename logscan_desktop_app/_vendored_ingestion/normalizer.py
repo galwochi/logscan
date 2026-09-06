@@ -1340,6 +1340,47 @@ class Normalizer:
             if component:
                 raw_message = f"[{component}] {header.get('message')}"
 
+        if record.format == "network_connection_csv_row":
+            # network_connection_csv_row (parsers.py, US-95): no free-text
+            # message field at all -- this is a fully structured
+            # connection-metadata row (IPs/ports/protocol/log type). Same
+            # "build a clean, readable recombination" precedent as
+            # proxifier_process_event above, keeping every real captured
+            # value visible instead of showing raw CSV text.
+            raw_message = (
+                f"{header.get('protocol')} {header.get('source_ip')}:{header.get('source_port')} "
+                f"-> {header.get('dest_ip')}:{header.get('dest_port')} ({header.get('log_type')})"
+            )
+
+        if record.format == "proxy_server_csv_row":
+            # proxy_server_csv_row (parsers.py, US-96): no free-text
+            # message field -- same reasoning as network_connection_csv_row
+            # just above.
+            raw_message = (
+                f"{header.get('method')} {header.get('url')} "
+                f"(user {header.get('user_ip')}) -> {header.get('status_code')}"
+            )
+
+        if record.format == "network_security_csv_row":
+            # network_security_csv_row (parsers.py, US-98): no free-text
+            # message field -- same reasoning as network_connection_csv_row
+            # above.
+            raw_message = (
+                f"{header.get('action')}: {header.get('source_ip')} -> {header.get('dest_ip')}"
+            )
+
+        if record.format == "os_event_csv_row":
+            # os_event_csv_row (parsers.py, US-97): the default
+            # `raw_message = header.get("message")` already picks up the
+            # real "Details for event N" text correctly -- this block only
+            # keeps hostname/event visible/searchable too, same "don't
+            # lose real captured information" precedent as
+            # healthapp_step_log_row/windows_cbs_log_row above.
+            hostname = header.get("hostname")
+            event_name = header.get("event")
+            if hostname and event_name:
+                raw_message = f"[{hostname}] [{event_name}] {header.get('message')}"
+
         if record.format == "awsctd_api_call_sequence":
             # awsctd_api_call_sequence (parsers.py, US-92): this format
             # has no free-text message field at all -- the default
@@ -2542,6 +2583,96 @@ class Normalizer:
             # fallback above.
             severity = Severity.INFO
 
+        if severity is Severity.UNKNOWN and record.format == "macos_syslog_text":
+            # macos_syslog_text (parsers.py, US-48/US-94): re-examined
+            # 2026-09-06 after Gal uploaded a real Linux_2k.log (a public
+            # Linux syslog dataset) that matches this exact same
+            # BSD-syslog wire shape -- no structural way to tell Mac and
+            # Linux syslog apart from content alone (same "date host
+            # process[pid]: message" grammar), so both share this one
+            # format. Unlike US-48's Mac-only conclusion (a genuinely
+            # fieldless format, nothing to infer from), real keyword
+            # signal IS present in the MESSAGE TEXT itself for a
+            # meaningful share of lines -- confirmed against the complete
+            # real Linux_2k.log (2,000 lines): "authentication failure"
+            # (489 lines), "check pass; user unknown" (117 lines),
+            # "Kerberos authentication failed"/"Authentication failed
+            # from ..." (23+15+8 lines) are all real failed-auth
+            # attempts; "ALERT exited abnormally with [N]" (43 lines) is
+            # a real crashed-process report; "session opened for user
+            # X"/"session closed for user X" (43+43+43+36+36 lines across
+            # several real users) are real, routine session lifecycle
+            # events. Confirmed with Gal directly (AskUserQuestion,
+            # 2026-09-06, "Apply to both") that this should apply to BOTH
+            # Mac and Linux logs sharing this format -- superseding US-48's
+            # "no severity" conclusion for Mac specifically -- rather than
+            # being scoped by source filename. Anything not matching one
+            # of these known, closed templates stays honestly UNKNOWN,
+            # same "don't guess beyond real evidence" discipline as every
+            # other content-based severity block in this file (e.g.
+            # healthapp_step_log_row's own closed template list above) --
+            # not an attempt to classify every possible syslog message.
+            message_lower = (raw_message or "").lower()
+            if (
+                "authentication failure" in message_lower
+                or "authentication failed" in message_lower
+                or "check pass; user unknown" in message_lower
+            ):
+                severity = Severity.WARN
+            elif "alert" in message_lower and "abnormally" in message_lower:
+                severity = Severity.ERROR
+            elif "session opened" in message_lower or "session closed" in message_lower:
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "proxy_server_csv_row":
+            # proxy_server_csv_row (parsers.py, US-96): `status_code` is a
+            # real, mechanically-extractable 3-digit HTTP status code, not
+            # free text -- mapped using the standard, widely-documented
+            # HTTP status-code convention (RFC 7231 semantics; the same
+            # one virtually every web server's own access-log tooling
+            # uses): 2xx/3xx (success/redirect) -> INFO, 4xx (client
+            # error) -> WARN, 5xx (server error) -> ERROR. Any other/
+            # unexpected leading digit is left honestly UNKNOWN rather
+            # than guessed at, same "safely inferable from the format
+            # alone" reasoning as pfsense_filterlog's own action-based
+            # mapping just above.
+            status_code = header.get("status_code") or ""
+            if status_code[:1] == "5":
+                severity = Severity.ERROR
+            elif status_code[:1] == "4":
+                severity = Severity.WARN
+            elif status_code[:1] in ("1", "2", "3"):
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "network_security_csv_row":
+            # network_security_csv_row (parsers.py, US-98): `action` is a
+            # real, mechanically-extractable enum (ALLOW/DENY in this
+            # sample), not free text -- mapped using the EXACT same
+            # reasoning and outcome as this file's own pfsense_filterlog
+            # block above (block/reject -> WARN, pass -> INFO): a
+            # firewall/appliance actively denying traffic is worth a
+            # human's attention, routine allowed traffic is not. Any
+            # other/unexpected action value is left honestly UNKNOWN
+            # rather than guessed at.
+            action = (header.get("action") or "").strip().upper()
+            if action in ("DENY", "BLOCK", "REJECT", "DROP"):
+                severity = Severity.WARN
+            elif action in ("ALLOW", "PASS", "ACCEPT"):
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "os_event_csv_row":
+            # os_event_csv_row (parsers.py, US-97): `event` is a real,
+            # literal word already in the data (Error/Login/Logout/File
+            # Access in this sample) -- not guessed. "error" anywhere in
+            # it (case-insensitive, so a future "System Error"/"Disk
+            # Error" style value still counts) -> ERROR; everything else
+            # is the routine, expected case, so INFO.
+            event_lower = (header.get("event") or "").lower()
+            if "error" in event_lower:
+                severity = Severity.ERROR
+            else:
+                severity = Severity.INFO
+
         tags: List[str] = []
         if _is_own_log_source(event.file_path or ""):
             # US-81: unconditional on record.format -- LogScan's own log
@@ -2554,24 +2685,33 @@ class Normalizer:
             tags.append("own_log")
         if record.format == "unrecognized":
             tags.append("unrecognized")
-        if record.format in ("macos_syslog_text", "macos_syslog_repeat_marker"):
+        if record.format in ("macos_syslog_text", "macos_syslog_repeat_marker") and severity is Severity.UNKNOWN:
             # US-48 (2026-08-21, per Gal: real Mac.log upload, "Is there any
             # technical way to solve it?" re: 342,000+ UNKNOWN-severity
             # rows). See _vendored_parsers.py's own comment at these two
             # formats for the full research + real-evidence writeup.
-            # Severity legitimately stays Severity.UNKNOWN below (there's no
-            # `level` field in header_fields for either format, so the
-            # generic `_normalize_severity(header.get("level"))` call above
-            # naturally falls through to UNKNOWN on its own -- no special-
-            # case needed here) -- this is NOT a parsing gap, it's a format
-            # that structurally never recorded a severity in the first
-            # place, confirmed against both Apple's own `log(1)` docs and
-            # Gal's direct confirmation he no longer has source access to
+            # This is NOT a parsing gap, it's a format that structurally
+            # never recorded a severity field in the first place,
+            # confirmed against both Apple's own `log(1)` docs and Gal's
+            # direct confirmation he no longer has source access to
             # re-export a structured (severity-carrying) version. Tagged so
             # search_service.py can hide these from the default Log
             # Explorer view (same _HIDDEN_BY_DEFAULT_TAGS mechanism as
             # blank_line, US-46) without ever pretending a real severity
             # exists -- still fully visible via the tag filter.
+            #
+            # US-94 (2026-09-06) added this file's own condition:
+            # `and severity is Severity.UNKNOWN` -- previously
+            # unconditional on `record.format` alone. Now that
+            # macos_syslog_text can get a real, keyword-inferred severity
+            # (see this file's own severity block above), a record that
+            # WAS successfully classified (e.g. a real "authentication
+            # failure" line, now WARN) must not still be tagged/hidden as
+            # if it had no severity at all -- only a record that's STILL
+            # genuinely UNKNOWN after that inference (no known keyword
+            # matched) gets this tag, same honest-hiding intent as before,
+            # just scoped correctly now that this format isn't
+            # unconditionally severity-less anymore.
             tags.append("no_native_severity")
         if record.format == "zeek_modbus_meta_line":
             # zeek_modbus_meta_line (parsers.py, US-27/US-68): matches

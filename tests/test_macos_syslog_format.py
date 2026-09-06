@@ -90,6 +90,24 @@ _REAL_MULTILINE_CONSTRAINT_DUMP_EXCERPT = (
 )
 
 
+# US-94 (2026-09-06): real content, copied verbatim from Gal's uploaded
+# Linux_2k.log (a public Linux syslog dataset) -- shares this exact same
+# BSD-syslog wire shape (no structural way to tell Mac and Linux syslog
+# apart from content alone), so it's recognized by this same
+# macos_syslog_text format. Gal asked to check whether these files were
+# parsing correctly, then (via AskUserQuestion) chose to have severity
+# inferred from real keywords in the message text, applying to both Mac
+# and Linux logs sharing this format -- superseding this file's own
+# earlier US-48 "always UNKNOWN" conclusion for Mac specifically.
+_REAL_LINUX_AUTH_FAILURE_EXCERPT = """\
+Jan 04 15:16:01 combo sshd(pam_unix)[19939]: authentication failure; logname= uid=0 euid=0 tty=NODEVssh ruser= rhost=218.188.2.4
+Jan 05 12:12:34 combo sshd(pam_unix)[23397]: check pass; user unknown
+Jan 05 04:06:18 combo su(pam_unix)[21416]: session opened for user cyrus by (uid=0)
+Jan 05 04:06:19 combo su(pam_unix)[21416]: session closed for user cyrus
+Jan 05 04:06:20 combo logrotate: ALERT exited abnormally with [1]
+"""
+
+
 def _events_from_text(text):
     events = []
     for i, line in enumerate(text.splitlines(), start=1):
@@ -204,6 +222,44 @@ def test_constraint_dump_folds_into_one_multiline_record_under_wechat():
     spotlight_records = [r for r in records if "SpotlightNetHelper" in r.header_event.raw_text]
     assert len(spotlight_records) == 1
     assert spotlight_records[0] is not wechat_record
+
+
+def test_linux_auth_failure_and_check_pass_get_warn_severity():
+    events = _events_from_text(_REAL_LINUX_AUTH_FAILURE_EXCERPT)
+    normalizer = Normalizer()
+    normalized = [normalizer.normalize(r) for r in group_into_records(events)]
+    assert normalized[0].severity.value == "WARN"  # "authentication failure; ..."
+    assert normalized[1].severity.value == "WARN"  # "check pass; user unknown"
+    assert "no_native_severity" not in normalized[0].tags
+    assert "no_native_severity" not in normalized[1].tags
+
+
+def test_linux_session_opened_and_closed_get_info_severity():
+    events = _events_from_text(_REAL_LINUX_AUTH_FAILURE_EXCERPT)
+    normalizer = Normalizer()
+    normalized = [normalizer.normalize(r) for r in group_into_records(events)]
+    assert normalized[2].severity.value == "INFO"  # "session opened for user cyrus ..."
+    assert normalized[3].severity.value == "INFO"  # "session closed for user cyrus"
+
+
+def test_linux_alert_exited_abnormally_gets_error_severity():
+    events = _events_from_text(_REAL_LINUX_AUTH_FAILURE_EXCERPT)
+    normalizer = Normalizer()
+    normalized = [normalizer.normalize(r) for r in group_into_records(events)]
+    assert normalized[4].severity.value == "ERROR"  # "ALERT exited abnormally with [1]"
+    assert "no_native_severity" not in normalized[4].tags
+
+
+def test_unmatched_linux_lines_still_stay_unknown_and_tagged():
+    """Not every real line matches a known keyword template -- e.g. a
+    kernel init message -- and those must still behave exactly as before
+    this fix: honestly UNKNOWN, tagged no_native_severity, same as any
+    Mac.log line that doesn't match either."""
+    events = _events_from_text("Jan 07 14:41:59 combo kernel: Initializing Cryptographic API\n")
+    normalizer = Normalizer()
+    normalized = [normalizer.normalize(r) for r in group_into_records(events)]
+    assert normalized[0].severity.value == "UNKNOWN"
+    assert "no_native_severity" in normalized[0].tags
 
 
 def test_no_bogus_standalone_records_for_the_constraint_dump_lines():
