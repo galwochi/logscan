@@ -514,7 +514,31 @@ _TOTAL_MATCHES_SCAN_CAP = 50_000
 # of imprecision. For Gal's own real problem-view queries (which match a
 # large, dense, and growing fraction of the table) this is expected to
 # almost never under-return.
-_ROW_FETCH_SCAN_CAP = 100_000
+#
+# 2026-09-07 -- lowered 100,000 -> 30,000 (real bug per Gal: "UI getting
+# stuck while import running"). This constant's own benchmark note above
+# (0.03s/0.09s/0.21s for 50K/200K/500K rows) was measured against an
+# IDLE, already-checkpointed database -- not Gal's real condition. His
+# own logscan.log showed this exact bounded path (reached via his usual
+# broad severity+text query, no Source filter in that specific case)
+# taking 60-97s while a large streamed import (log20250624.zip, 644MB)
+# was actively inserting 20,000-record chunks at the same time. The
+# MOST RECENT `_ROW_FETCH_SCAN_CAP` rows by rowid are, by construction,
+# exactly the rows an active concurrent import just wrote or is about to
+# write -- i.e. the pages most likely to still be sitting in the WAL
+# rather than the checkpointed main database file, each one costing an
+# extra WAL-index lookup instead of a plain page read. That WAL-lookup
+# overhead, not the raw row count, is almost certainly why the real cost
+# was 100-1000x the idle benchmark above -- and it scales with how many
+# of the scanned rows are WAL-resident, which scales with the scan cap
+# itself. 30,000 (1.5x a single ingest chunk's own 20,000-record size,
+# ingest_pipeline.py's `_CHUNK_SIZE`) keeps the "almost never
+# under-return" property for Gal's own dense problem-view queries
+# (unchanged from the reasoning above -- his matches are a large, dense
+# fraction of the table, so 30,000 recent rows still comfortably covers
+# them) while cutting the WAL-resident-row exposure, and therefore the
+# contention window, by well over 3x from the previous 100,000.
+_ROW_FETCH_SCAN_CAP = 30_000
 
 
 def default_db_path() -> str:
@@ -2143,7 +2167,53 @@ class SearchService:
             and len(severity_or_text[0]) >= 1
             and len(severity_or_text[1]) >= 1
             and not severities
-            and not sources
+            # 2026-09-07 -- `and not sources` REMOVED (real bug per Gal's
+            # own logscan.log: "UI getting stuck while import running").
+            # Gal's real Explorer state had 17 sources checked in the
+            # Source picker PLUS his usual mixed severity+text query
+            # (`severity:unknown or severity:n/a or ... or "critical" or
+            # ...`) -- confirmed via the log's own `search: 2000/591805
+            # matches in 44.183s`/`43.789s` lines (sources=[...17 values])
+            # taking 44-88s each, right as `Dashboard: rebuilt in 22.179s`
+            # and heavy concurrent `add_records` chunks were also running.
+            # Traced directly in this file: `clauses` already puts the
+            # Source-picker filter in its OWN clause, compiled via
+            # `_or_field("source", sources)` (a single flat `source IN
+            # (...)`, indexed, since the v4.9.142 `FieldIn` fix) --
+            # `query_ast` (used just above to compute `severity_or_text`)
+            # is only ever `clauses[-1]`, so the source clause was NEVER
+            # part of what `_severity_or_text_chain()` inspects either way.
+            # With `sources` blocking this rewrite, that combination fell
+            # all the way through to the `else` branch's free-text
+            # `COUNT(*) OVER()` window-function query (see that branch's
+            # own comment) -- the single most expensive path in this file,
+            # forcing SQLite to materialize and sort the ENTIRE matched set
+            # (591,805 rows here) before `LIMIT` could trim it, exactly the
+            # `SCAN`-class cost this file's other rewrites already exist to
+            # avoid, just reached via a shape neither one was guarding yet.
+            #
+            # Safe to remove: `_union_severity_text_search()` (below) was
+            # already built to AND an arbitrary `rest_clauses` list into
+            # every UNION branch (that's exactly how since/until reach it
+            # today) -- `rest_clauses = clauses[:-1]` already contains the
+            # Source clause whenever `sources` is set (it's appended to
+            # `clauses` BEFORE the query_text clause, see the top of this
+            # method), so no new plumbing is needed: every severity branch
+            # and every free-text branch simply gets `AND source IN (...)`
+            # added on top, same as it already gets `AND` with since/until.
+            # `exclude_own_log` (passed through unchanged) is also already
+            # correct here -- `_search()`'s own `exclude_own_log` variable
+            # is already computed as `... and not sources`, i.e. it's
+            # already False whenever `sources` is set, before this rewrite
+            # even runs, matching this method's own documented reasoning
+            # for why a Source-filtered query should never get the
+            # own_log exclusion.
+            #
+            # Deliberately NOT also removing `and not severities` here:
+            # that's a different, unevidenced combination (a checked
+            # Severity checkbox AND a typed severity+text query at the
+            # same time) -- same "only fix the evidenced shape" discipline
+            # every other narrow rewrite in this file follows.
         )
 
         # COUNT(*) OVER() (2026-08-13, AC per Gal: "not responding again" --

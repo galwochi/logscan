@@ -1998,24 +1998,96 @@ def test_mixed_union_rewrite_not_used_when_severity_checkboxes_also_applied(tmp_
     assert not any("union" in s.lower() for s in top_level)
 
 
-def test_mixed_union_rewrite_not_used_when_source_filter_also_applied(tmp_path):
-    """Same precedent, for the `sources` param."""
+def test_mixed_union_rewrite_used_when_source_filter_also_applied(tmp_path):
+    """2026-09-07 -- REVERSED from the old `not_used_...` version of this
+    test (real bug per Gal: "UI getting stuck while import running").
+    Real evidence: Gal's own logscan.log showed his usual mixed
+    severity+text query, WITH 17 sources checked in Explorer's Source
+    picker, taking 44-88s (`search: 2000/591805 matches in 44.183s`)
+    during a heavy concurrent import -- because `needs_mixed_union_
+    rewrite` used to exclude `sources` entirely, so this combination fell
+    through to the `else` branch's `COUNT(*) OVER()` window-function
+    query (the single most expensive path in this file) instead of the
+    fast, index-driven UNION rewrite every OTHER shape of this query
+    already gets.
+
+    `not sources` was removed from `needs_mixed_union_rewrite`'s guard
+    (search_service.py) -- see that change's own comment for why this is
+    safe: `_union_severity_text_search()`'s `rest_clauses` mechanism
+    already generically ANDs whatever's in it (since/until today) into
+    every UNION branch, and the Source-picker filter is already its own
+    separate clause in `clauses` (compiled via `_or_field("source", ...)`,
+    a flat indexed `source IN (...)` since the v4.9.142 fix) that lands
+    in `rest_clauses` for free once `sources` is allowed through.
+
+    This test now asserts the OPPOSITE of its old name: a UNION query
+    (index-driven) is used, NOT the window-function query, AND the
+    source filter is genuinely applied (a matching-severity row from a
+    DIFFERENT, unselected source must not appear)."""
     service = SearchService(db_path=str(tmp_path / "mixed_source_and_text.db"))
-    r = _FakeRecord(0)
-    r.severity = "ERROR"
-    r.source = "app.log"
-    r.message = "a critical event"
-    service.add_records([r])
+    r1 = _FakeRecord(0)
+    r1.severity = "ERROR"
+    r1.source = "app.log"
+    r2 = _FakeRecord(1)
+    r2.severity = "ERROR"
+    r2.source = "other.log"  # NOT selected -- must be excluded by the source filter
+    service.add_records([r1, r2])
 
     statements = []
     service.store.connection.set_trace_callback(statements.append)
     try:
-        service.search(sources=["app.log"], query_text='severity:error or "critical"', limit=10)
+        result = service.search(sources=["app.log"], query_text='severity:error or "critical"', limit=10)
     finally:
         service.store.connection.set_trace_callback(None)
     top_level = [s for s in statements if not s.strip().startswith("--")]
 
-    assert not any("union" in s.lower() for s in top_level)
+    assert any("union" in s.lower() for s in top_level), (
+        f"expected the mixed UNION rewrite to run now that sources is allowed through, got: {top_level}"
+    )
+    assert not any("over (" in s.lower() or "over(" in s.lower() for s in top_level), (
+        f"expected the expensive COUNT(*) OVER() window-function query to NOT run, got: {top_level}"
+    )
+    assert result.total_matches == 1
+    assert [rec["source"] for rec in result.records] == ["app.log"]
+
+
+def test_mixed_union_rewrite_with_sources_still_filters_by_source_when_broad(tmp_path):
+    """2026-09-07 -- companion to the test just above: once `sources` is
+    allowed through `needs_mixed_union_rewrite`'s guard, the OVER-the-cap
+    (`_bounded_rows()`) path must ALSO still apply the source filter
+    correctly, not just the below-cap exact-JOIN path -- both branches of
+    `_union_severity_text_search()` build `combined_where_sql`/`rest_ast`
+    independently (see that method's own code), so this exercises the
+    other one."""
+    from logscan_desktop_app.search_service import _TOTAL_MATCHES_SCAN_CAP
+
+    service = SearchService(db_path=str(tmp_path / "mixed_union_source_broad.db"))
+    over_cap = _TOTAL_MATCHES_SCAN_CAP + 500
+    selected_records = [_FakeRecord(i) for i in range(over_cap)]
+    for r in selected_records:
+        r.severity = "ERROR"
+        r.source = "app.log"
+    other_source_row = _FakeRecord(over_cap)
+    other_source_row.severity = "ERROR"
+    other_source_row.source = "other.log"  # NOT selected -- must never appear
+    service.add_records(selected_records + [other_source_row])
+
+    statements = []
+    service.store.connection.set_trace_callback(statements.append)
+    try:
+        result = service.search(
+            sources=["app.log"], query_text='severity:error or "critical"', limit=10
+        )
+    finally:
+        service.store.connection.set_trace_callback(None)
+    top_level = [s for s in statements if not s.strip().startswith("--")]
+
+    assert any("not indexed" in s.lower() for s in top_level), (
+        f"expected the bounded NOT INDEXED row-fetch once over the cap, got: {top_level}"
+    )
+    assert result.truncated
+    assert result.total_matches == _TOTAL_MATCHES_SCAN_CAP
+    assert all(rec["source"] == "app.log" for rec in result.records)
 
 
 def test_mixed_union_rewrite_uses_bounded_row_fetch_when_total_matches_is_capped(tmp_path):
@@ -2337,7 +2409,7 @@ def test_mixed_union_rewrite_bounded_broad_case_also_excludes_own_log(tmp_path):
 # Root cause: `_search()`'s broad-query branch was unconditionally
 # routing every broad query -- Source-filtered ones included -- through
 # `_bounded_rows()`, which only ever looks at the most recently INSERTED
-# `_ROW_FETCH_SCAN_CAP` (100,000) rows database-WIDE (by rowid) before
+# `_ROW_FETCH_SCAN_CAP` (30,000 as of 2026-09-07; was 100,000) rows database-WIDE (by rowid) before
 # applying any filter. Once enough OTHER rows get inserted after a given
 # source's own rows (exactly Gal's real bulk-import-a-whole-folder
 # workflow), that source's rows fall completely outside the window, so
