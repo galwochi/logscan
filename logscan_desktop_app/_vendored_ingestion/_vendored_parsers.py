@@ -2740,6 +2740,48 @@ LOG_FORMATS.extend([
         r"^(?P<label>\w+/\w+(?:_\w+)*),(?P<sequence>\d+(?: \d+)*)$")),
 ])
 
+# windows_cbs_log_row -- US-93 (2026-09-06). Gal uploaded `Windows_2k.log`
+# (public loghub Windows CBS/component-based-servicing dataset, 2,000
+# lines) plus screenshots showing every row at Severity: N/A with an
+# inferred/fallback timestamp instead of the real one embedded in each
+# line, then directly: "Please open US to add support in windows.log
+# files."
+#
+# Confirmed against the complete uploaded file (2,000 lines, 100% match,
+# 0 exceptions):
+#   <timestamp>, <level>    <component>    <message>
+# e.g.:
+#   2016-09-28 04:30:30, Info                  CBS    Loaded Servicing
+#   Stack v6.1.7601.23505 with Core: C:\Windows\winsxs\...
+#
+# <timestamp> is always plain `YYYY-MM-DD HH:MM:SS` (no fraction, no
+# timezone) -- already one of `_parse_timestamp()`'s registered
+# `_TIMESTAMP_FORMATS`, no new timestamp format needed. <level> is
+# always the literal word `Info` in this 2,000-line sample (padded with
+# variable trailing whitespace to line up in a fixed-width column) --
+# but the field is a genuine severity slot, not a fixed enum: the
+# regex captures any `\w+` token here rather than hardcoding "Info",
+# since the same underlying Windows CBS log source can in principle
+# also emit "Error"/"Warning" lines in other captures (a real CBS.log
+# from Gal's own machine, already on file in this project from
+# 2026-08-09, is the same shape and format vendor). <component> is a
+# short all-caps token (CBS 1,973 times, CSI 27 times in this sample;
+# not treated as a fixed enum either -- other real CBS logs can contain
+# further component values). <message> is free text, sometimes
+# containing its own embedded secondary timestamp-looking tokens (e.g.
+# CSI's `00000001@2016/9/27:20:30:31.455`) which are NOT the record's
+# real timestamp and must not be confused with the leading
+# `<timestamp>, ` group. See claude/us-93-windows-cbs-log-format-notes.md
+# for the full investigation, including the collision check confirming
+# this can't misfire against any other registered format.
+LOG_FORMATS.extend([
+    ("windows_cbs_log_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}), "
+        r"(?P<level>\w+)\s+"
+        r"(?P<component>\S+)\s+"
+        r"(?P<message>.*)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""

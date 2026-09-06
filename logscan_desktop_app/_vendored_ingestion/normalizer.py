@@ -1329,6 +1329,17 @@ class Normalizer:
             if component:
                 raw_message = f"[{component}] {header.get('message')}"
 
+        if record.format == "windows_cbs_log_row":
+            # windows_cbs_log_row (parsers.py, US-93): same reasoning as
+            # healthapp_step_log_row just above -- the default
+            # `raw_message = header.get("message")` already picks up the
+            # real free-text message correctly, this block only keeps
+            # the component (CBS/CSI/etc.) visible/searchable instead of
+            # silently dropping it from the Message column.
+            component = header.get("component")
+            if component:
+                raw_message = f"[{component}] {header.get('message')}"
+
         if record.format == "awsctd_api_call_sequence":
             # awsctd_api_call_sequence (parsers.py, US-92): this format
             # has no free-text message field at all -- the default
