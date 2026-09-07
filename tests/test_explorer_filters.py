@@ -373,6 +373,43 @@ def test_run_search_logs_its_own_full_cycle_duration(qtbot, tmp_path, caplog):
     assert matches, "_run_search() should log its own full filter->search->render duration"
 
 
+# ==== SearchWorker signal-delivery timing (2026-09-07, v4.9.148) -- see
+# search_worker.py's own module docstring for the full real-evidence
+# writeup: Gal's own logscan.log showed a 64.337s `_run_search` full
+# cycle against only 1.622s of actual SQL time, with two controlled
+# benchmarks against this codebase already ruling out the two most
+# likely code-level causes at this project's own db scale. This confirms
+# _on_ok()'s new "SearchWorker: signal delivery delay" log line actually
+# fires on a real (non-":memory:", genuinely-async SearchWorker-backed)
+# search, so the NEXT real log from Gal carries this breakdown too. ====
+
+def test_on_ok_logs_signal_delivery_delay(qtbot, tmp_path, caplog, monkeypatch):
+    # This new log line only fires on the genuinely-async SearchWorker
+    # path -- the ":memory:" branch _start_search() takes for every OTHER
+    # test in this suite (see conftest.py's autouse _isolated_logscan_db
+    # fixture) returns before ever constructing a SearchWorker at all.
+    # Overriding default_db_path to a real, isolated tmp_path file for
+    # just this test exercises the real path, same as
+    # test_search_worker.py's own tests already do directly against
+    # SearchWorker.
+    real_db_path = str(tmp_path / "explorer_real.db")
+    monkeypatch.setattr("logscan_desktop_app.search_service.default_db_path", lambda: real_db_path)
+
+    caplog.set_level(logging.INFO, logger="logscan")
+    win = MainWindow()
+    qtbot.addWidget(win)
+    explorer = win._views["explorer"]
+    assert explorer._search_service.db_path == real_db_path  # confirms the async worker path is in play
+    _ingest(win, qtbot, tmp_path)
+
+    caplog.clear()
+    explorer._severity_checks["INFO"].setChecked(False)  # any real filter change re-triggers _run_search()
+    _wait_for_search(qtbot, explorer)
+
+    matches = [r for r in caplog.records if "signal delivery delay" in r.message]
+    assert matches, "_on_ok() should log the emit -> callback signal delivery delay for every real search"
+
+
 # ==== _on_row_clicked() timing instrumentation (2026-08-15, v4.9.8, AC per
 # Gal: "again UI freezing for long seconds" -- a screenshot of Log Explorer
 # frozen with a query and results already visible, right after v4.9.7's

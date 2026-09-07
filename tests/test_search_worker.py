@@ -6,8 +6,25 @@ wiring, the ":memory:" bypass, and the re-entrancy guard) is covered
 separately in test_explorer_filters.py; these tests cover the worker in
 isolation, mirroring test_startup_detection_worker.py's own pattern.
 
+v4.9.148 (2026-09-07) additions: `test_worker_records_emitted_at_after_a_
+successful_search` and `test_worker_logs_scheduling_and_construction_
+timing` cover the new purely-diagnostic timing added per real evidence in
+Gal's own logscan.log -- see search_worker.py's own module docstring
+update for the full writeup (a 64.337s full search cycle against only
+1.622s of actual SQL time, with two controlled benchmarks against this
+codebase already ruling out the two most likely code-level causes at
+this project's own db scale). These tests only confirm the new
+instrumentation fires and records sane values -- same "purely additive,
+no behavior change" contract as every other diagnostic log line in this
+file, verified the same way test_distinct_sources_logs_its_own_duration/
+test_context_lines_logs_its_own_duration (test_search_service.py) verify
+theirs.
+
 Run with: python -m pytest tests/test_search_worker.py -v
 """
+
+import logging
+import time
 
 from logscan_desktop_app.ingest_pipeline import ingest_file
 from logscan_desktop_app.search_service import SearchService
@@ -84,3 +101,67 @@ def test_worker_emits_error_instead_of_raising_on_a_bad_db_path(qtbot, tmp_path)
     with qtbot.waitSignal(worker.error, timeout=5000, raising=True):
         worker.start()
     worker.wait(5000)
+
+
+def test_worker_records_emitted_at_after_a_successful_search(qtbot, tmp_path):
+    """v4.9.148: `emitted_at` is None until a search actually finishes
+    successfully, then holds a perf_counter() timestamp taken right
+    before finished_ok.emit() -- explorer_view.py's _on_ok() uses this to
+    measure Qt's own queued-signal delivery delay (see that method's own
+    comment and search_worker.py's module docstring for the real-evidence
+    writeup this exists to help pin down)."""
+    db_path = str(tmp_path / "worker_emitted_at.db")
+    _seed(tmp_path, db_path)
+
+    worker = SearchWorker(db_path, {})
+    assert worker.emitted_at is None  # nothing has run yet
+
+    before_start = time.perf_counter()
+    with qtbot.waitSignal(worker.finished_ok, timeout=5000):
+        worker.start()
+    worker.wait(5000)
+    after_finish = time.perf_counter()
+
+    assert worker.emitted_at is not None
+    # A sane timestamp: taken somewhere between starting the worker and
+    # this test observing the signal having fired.
+    assert before_start <= worker.emitted_at <= after_finish
+
+
+def test_worker_does_not_set_emitted_at_on_a_query_error(qtbot, tmp_path):
+    """v4.9.148: the query_error/error paths return before reaching the
+    `finished_ok.emit()` line, so `emitted_at` should stay None -- there
+    is no successful delivery to time for those outcomes."""
+    db_path = str(tmp_path / "worker_emitted_at_query_error.db")
+    _seed(tmp_path, db_path)
+
+    worker = SearchWorker(db_path, dict(query_text="severity:ERROR AND"))
+    with qtbot.waitSignal(worker.query_error, timeout=5000, raising=True):
+        worker.start()
+    worker.wait(5000)
+
+    assert worker.emitted_at is None
+
+
+def test_worker_logs_scheduling_and_construction_timing(qtbot, tmp_path, caplog):
+    """v4.9.148: confirms the two new purely-diagnostic log lines fire --
+    thread scheduling delay (construction -> run() starting) and
+    SearchService() construction time -- so the NEXT real logscan.log
+    from Gal carries this breakdown automatically. Does not assert on the
+    actual durations (this sandbox's timing has no relation to Gal's real
+    machine/database scale, which is the whole reason these numbers
+    couldn't be predicted from here in the first place -- see
+    search_worker.py's own module docstring)."""
+    db_path = str(tmp_path / "worker_timing_logs.db")
+    _seed(tmp_path, db_path)
+    caplog.set_level(logging.INFO, logger="logscan")
+
+    worker = SearchWorker(db_path, {})
+    with qtbot.waitSignal(worker.finished_ok, timeout=5000):
+        worker.start()
+    worker.wait(5000)
+
+    scheduling_matches = [r for r in caplog.records if "thread scheduling delay" in r.message]
+    construct_matches = [r for r in caplog.records if "SearchService() construction took" in r.message]
+    assert scheduling_matches, "run() should log the construction -> run() scheduling delay"
+    assert construct_matches, "run() should log SearchService() construction time separately from search()"

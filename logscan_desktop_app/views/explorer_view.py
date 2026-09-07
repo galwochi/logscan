@@ -1338,6 +1338,25 @@ class ExplorerView(QWidget):
         worker = SearchWorker(self._search_service.db_path, params, self)
 
         def _on_ok(result) -> None:
+            # v4.9.148 diagnostic timing, per real evidence in Gal's own
+            # logscan.log during a heavy concurrent-ingest stress test:
+            # `_finish_search()`'s own full-cycle log showed a 64.337s
+            # total against `search()`'s own internal timing of only
+            # 1.622s for the SAME search -- see search_worker.py's own
+            # docstring update for the full writeup and what's already
+            # been ruled out. This measures the ONE remaining un-timed
+            # segment: how long Qt's queued cross-thread signal delivery
+            # itself took, from the moment SearchWorker.run() called
+            # `finished_ok.emit()` (on ITS thread) to this callback
+            # actually running (on the MAIN thread). Purely additive --
+            # no behavior change.
+            if worker.emitted_at is not None:
+                delivery_delay = time.perf_counter() - worker.emitted_at
+                level = logger.warning if delivery_delay > 1.0 else logger.info
+                level(
+                    "SearchWorker: signal delivery delay (emit -> _on_ok running on main thread): %.3fs",
+                    delivery_delay,
+                )
             self._show_results(result.records, result.total_matches, result.hidden_by_default_count)
             self._finish_search()
 
