@@ -43,6 +43,7 @@ from logscan_desktop_app.alert_rules import (
     AlertTrigger,
     default_rules,
 )
+from logscan_desktop_app._vendored_storage.schema import ensure_new_error_type_alert_index
 from logscan_desktop_app.app_logging import get_logger
 from logscan_desktop_app.detection_service import DetectionService
 from logscan_desktop_app.search_service import SearchService
@@ -279,16 +280,34 @@ class AlertService:
     def _evaluate_new_error_type(self, rule: AlertRule) -> List[AlertTrigger]:
         """Fires at most once per US-09 clustering signature, ever -- once
         a signature has ever produced an `alerts` row (any status,
-        including long-since Resolved), `_group_key_ever_alerted()` skips
-        it permanently. "A NEW kind of error" isn't something that should
-        re-fire on a cooldown timer the way Threshold/Spike/Absence can;
-        it either has been seen before or it hasn't."""
+        including long-since Resolved), it's skipped permanently ("A NEW
+        kind of error" isn't something that should re-fire on a cooldown
+        timer the way Threshold/Spike/Absence can; it either has been seen
+        before or it hasn't).
+
+        2026-09-07 (per Gal: a fresh logscan.log, no accompanying message,
+        a ~57-minute sustained batch-import session -- `AlertsEvaluateWorker:
+        computed evaluate()` climbing steadily from 2.680s to 90.716s over
+        that session): this used to call a separate `_group_key_
+        ever_alerted()` query PER clustered issue -- the exact same
+        "N separate SQL queries every evaluation cycle" anti-pattern
+        `_evaluate_absence()`'s own 2026-08-31 fix already eliminated for
+        sources, just not yet applied here for issues. Batched into ONE
+        `WHERE group_key IN (...)` query below, same "N-queries -> 1"
+        precedent. See `ensure_new_error_type_alert_index()`'s own
+        docstring (`_vendored_storage/schema.py`) for the complementary
+        indexing half of this fix (the existing `(rule_id, group_key)`
+        index doesn't serve a `group_key`-only lookup, batched or not)."""
+        ensure_new_error_type_alert_index(self._conn)
         severities = tuple(rule.params.get("severities") or ["ERROR", "FATAL"])
         issues, _truncated = self._detection_service.clustered_issues(severities=severities)
+        if not issues:
+            return []
+        group_keys = [f"new_error_type:{issue.signature}" for issue in issues]
+        already_alerted = self._group_keys_ever_alerted(group_keys)
         triggers = []
-        for issue in issues:
-            group_key = f"new_error_type:{issue.signature}"
-            if self._group_key_ever_alerted(group_key):
+        for issue, group_key in zip(issues, group_keys):
+            if group_key in already_alerted:
                 continue
             triggers.append(
                 AlertTrigger(
@@ -306,9 +325,27 @@ class AlertService:
             )
         return triggers
 
-    def _group_key_ever_alerted(self, group_key: str) -> bool:
-        row = self._conn.execute("SELECT 1 FROM alerts WHERE group_key = ? LIMIT 1", (group_key,)).fetchone()
-        return row is not None
+    def _group_keys_ever_alerted(self, group_keys: List[str]) -> set:
+        """Batched replacement for a per-`group_key` `_group_key_ever_
+        alerted()` call -- one round trip regardless of how many issues
+        `_evaluate_new_error_type()` found this cycle. SQLite's default
+        `SQLITE_MAX_VARIABLE_NUMBER` (999 on the vendored/most builds) can
+        be smaller than a single evaluate() cycle's issue count on a large
+        enough dataset, so this chunks the `IN (...)` list defensively
+        rather than assuming it always fits in one statement."""
+        if not group_keys:
+            return set()
+        found: set = set()
+        chunk_size = 900  # comfortably under SQLite's default 999-variable limit
+        for i in range(0, len(group_keys), chunk_size):
+            chunk = group_keys[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT DISTINCT group_key FROM alerts WHERE group_key IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            found.update(row["group_key"] for row in rows)
+        return found
 
     def _evaluate_spike(self, rule: AlertRule) -> List[AlertTrigger]:
         """Wraps US-10's existing detect_spikes() (via DetectionService,

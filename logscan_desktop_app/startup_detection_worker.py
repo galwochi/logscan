@@ -92,6 +92,7 @@ from logscan_desktop_app._vendored_ranking import IssueScore
 from logscan_desktop_app._vendored_storage.schema import (
     ensure_absence_alert_index,
     ensure_context_lines_index,
+    ensure_new_error_type_alert_index,
     ensure_query_planner_stats,
     ensure_reference_file_index,
     ensure_own_log_index,
@@ -246,6 +247,15 @@ class StartupDetectionWorker(QThread):
             # docstring (schema.py) for the full EXPLAIN QUERY PLAN
             # root-cause and the synthetic-benchmark speedup it measured.
             ensure_absence_alert_index(search_service.store.connection)
+            # 2026-09-07 (Gal's real logscan.log, no accompanying message,
+            # a ~57-minute sustained batch-import session):
+            # `AlertsEvaluateWorker: computed evaluate()` climbed steadily
+            # from 2.680s to 90.716s over that session. Same lazy,
+            # off-main-thread, run-once bootstrap as the calls above -- see
+            # `ensure_new_error_type_alert_index()`'s own docstring
+            # (schema.py) for the full EXPLAIN QUERY PLAN root-cause and
+            # the synthetic-benchmark speedup it measured.
+            ensure_new_error_type_alert_index(search_service.store.connection)
             detection_service = DetectionService(search_service)
             ranked_result = detection_service.ranked_issues()
             alerts_result = detection_service.active_alerts()

@@ -1585,3 +1585,68 @@ def ensure_absence_alert_index(conn: sqlite3.Connection) -> None:
     conn.commit()
     elapsed = time.perf_counter() - started
     logger.warning("ensure_absence_alert_index: built idx_log_records_source_ingested in %.3fs", elapsed)
+
+
+def ensure_new_error_type_alert_index(conn: sqlite3.Connection) -> None:
+    """Builds `idx_alerts_group_key_lookup` (`group_key` alone, not the
+    existing composite `idx_alerts_group_key (rule_id, group_key)`) if
+    it's not already there.
+
+    Real evidence, from a fresh logscan.log Gal sent 2026-09-07 (no
+    accompanying message -- a long, sustained batch-import session, ~57
+    minutes, 163 files imported back to back from a Hadoop/YARN container-
+    log dataset): `AlertsEvaluateWorker: computed evaluate()` climbed
+    steadily from 2.680s at the start of the session to 90.716s by the
+    end -- not a one-off spike, a real, roughly monotonic degradation
+    tracking the length of the session.
+
+    Root cause, confirmed via `EXPLAIN QUERY PLAN` against a synthetic
+    table built to the same shape: `AlertService._group_key_ever_alerted()`
+    runs `SELECT 1 FROM alerts WHERE group_key = ? LIMIT 1` once PER
+    CLUSTERED ISSUE inside `_evaluate_new_error_type()` (the New Error
+    Type rule's own per-cycle loop, see that method above) -- and the only
+    existing index on this table, `idx_alerts_group_key (rule_id,
+    group_key)`, does NOT help a query that constrains `group_key` alone
+    without `rule_id`: `EXPLAIN QUERY PLAN` shows `SCAN alerts USING
+    COVERING INDEX idx_alerts_group_key` (a full index-order scan, `SEARCH`
+    is only available when the composite index's LEADING column --
+    `rule_id` here -- is also constrained), not a seek. A synthetic
+    benchmark (50,000-row `alerts` table, 2,000 lookups) measured 1.688s
+    against the existing index alone vs. 0.005s once this dedicated
+    `group_key`-only index exists -- a ~370x speedup for exactly this
+    query shape. Both the NUMBER of clustered issues found (one query
+    each) and the SIZE of the `alerts` table itself (what each query scans
+    through) grow together over a long ingest session like Gal's, which is
+    exactly why this degrades roughly monotonically rather than staying
+    flat -- matching his real 2.680s -> 90.716s curve.
+
+    This index alone would already help every remaining per-issue query;
+    `_evaluate_new_error_type()` was ALSO changed to batch all of a
+    cycle's lookups into one `WHERE group_key IN (...)` query (same
+    "N-queries-per-item -> 1 batched query" precedent as the
+    `latest_ingested_at_by_source()` N+1 fix, `ensure_absence_alert_index()`
+    above) -- the two fixes are complementary, not redundant: the batch
+    turns N round trips into 1, and this index makes that 1 query (and any
+    remaining single-`group_key` lookup) an efficient seek instead of a
+    full scan.
+
+    Same "must never run synchronously on the startup path" precedent as
+    every other `ensure_*_index()` in this module -- called from
+    `StartupDetectionWorker.run()` (every install pays this once, off the
+    main thread, before Alerts' first live evaluation cycle ever needs it)
+    AND self-healing from `AlertService._evaluate_new_error_type()` itself,
+    same as `ensure_absence_alert_index()`'s own self-healing call site.
+    The `alerts` table is typically far smaller than `log_records`, so
+    even a cold build here is expected to be fast -- but the same
+    `sqlite_master` pre-check/off-main-thread discipline costs nothing to
+    keep, and keeps this function consistent with its siblings."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_alerts_group_key_lookup'"
+    ).fetchone()
+    if exists is not None:
+        return
+    started = time.perf_counter()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_group_key_lookup ON alerts (group_key)")
+    conn.commit()
+    elapsed = time.perf_counter() - started
+    logger.warning("ensure_new_error_type_alert_index: built idx_alerts_group_key_lookup in %.3fs", elapsed)

@@ -195,6 +195,85 @@ def test_new_error_type_fires_separately_for_a_genuinely_different_signature(tmp
     assert second[0].group_key != first[0].group_key
 
 
+def test_new_error_type_batches_group_key_lookups_into_one_query(tmp_path, monkeypatch):
+    # 2026-09-07 fix: _evaluate_new_error_type() used to call a separate
+    # `_group_key_ever_alerted()` query PER clustered issue -- confirms
+    # this now issues exactly ONE `WHERE group_key IN (...)` query
+    # regardless of how many distinct issues are found this cycle, same
+    # "N-queries -> 1" precedent as the absence-rule fix.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
+    search, alerts = _new_service(tmp_path)
+    for rule in alerts.list_rules():
+        rule.enabled = rule.rule_type == NEW_ERROR_TYPE
+        alerts.update_rule(rule)
+
+    # Three genuinely different exception messages -> three distinct
+    # clustered issues/signatures in one evaluate() cycle.
+    _ingest(
+        search,
+        tmp_path,
+        "multi.log",
+        [
+            _log_line(BASE, "ERROR", "java.lang.Exception: first distinct failure"),
+            _log_line(BASE, "ERROR", "java.lang.RuntimeException: second distinct failure"),
+            _log_line(BASE, "ERROR", "java.io.IOException: third distinct failure"),
+        ],
+    )
+
+    executed = []
+    alerts._conn.set_trace_callback(lambda sql: executed.append(sql))
+    result = alerts.evaluate()
+    alerts._conn.set_trace_callback(None)
+
+    assert len(result) == 3  # all three genuinely new signatures fire
+    lookup_queries = [sql for sql in executed if "FROM alerts WHERE group_key IN" in sql]
+    assert len(lookup_queries) == 1, (
+        f"expected exactly one batched group_key lookup query, got {len(lookup_queries)}: {lookup_queries}"
+    )
+
+
+def test_new_error_type_batched_lookup_still_skips_already_alerted_signatures(tmp_path, monkeypatch):
+    # Correctness, not just query count: mixing some already-alerted
+    # signatures with some genuinely new ones in the SAME cycle must still
+    # only report the new ones, same as the per-issue loop did before.
+    monkeypatch.setattr(detection_service, "DETECTION_CACHE_COUNT_TOLERANCE", 0)
+    search, alerts = _new_service(tmp_path)
+    for rule in alerts.list_rules():
+        rule.enabled = rule.rule_type == NEW_ERROR_TYPE
+        alerts.update_rule(rule)
+
+    _ingest(search, tmp_path, "a.log", [_log_line(BASE, "ERROR", "java.lang.Exception: already seen failure")])
+    first = alerts.evaluate()
+    assert len(first) == 1
+    alerts.resolve(first[0].id)
+
+    # Same source now ALSO produces a genuinely new, second signature --
+    # the already-alerted one must not re-fire, the new one must.
+    _ingest(search, tmp_path, "a.log", [_log_line(BASE, "ERROR", "java.lang.Exception: brand new failure")])
+    second = alerts.evaluate()
+
+    assert len(second) == 1
+    assert "brand new failure" in second[0].meta["sample_message"]
+    assert second[0].group_key != first[0].group_key
+
+
+def test_new_error_type_with_zero_issues_issues_no_lookup_query(tmp_path):
+    # Defensive: an empty clustered-issues result must short-circuit
+    # before even attempting a (necessarily empty) IN (...) query.
+    search, alerts = _new_service(tmp_path)
+    for rule in alerts.list_rules():
+        rule.enabled = rule.rule_type == NEW_ERROR_TYPE
+        alerts.update_rule(rule)
+
+    executed = []
+    alerts._conn.set_trace_callback(lambda sql: executed.append(sql))
+    result = alerts.evaluate()
+    alerts._conn.set_trace_callback(None)
+
+    assert result == []
+    assert not any("FROM alerts WHERE group_key IN" in sql for sql in executed)
+
+
 # ==== SPIKE ====
 
 def test_spike_rule_creates_an_alert_for_a_real_detected_burst(tmp_path):
