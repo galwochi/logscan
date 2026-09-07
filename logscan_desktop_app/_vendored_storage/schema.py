@@ -502,8 +502,55 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
     one result arrives, in exchange for it arriving correct instead of
     wrong. Applies to every caller of connect() (SearchWorker, StoreWorker,
     StartupDetectionWorker, the main-thread SearchService) uniformly, not
-    just the one that surfaced this."""
+    just the one that surfaced this.
+
+    v4.9.150 (2026-09-07, real evidence -- Gal's own logscan.log, AC "add
+    logging first, don't guess"): `SearchWorker: SearchService()
+    construction took` (v4.9.148's own diagnostic) has twice now logged a
+    genuinely large number -- 12.324s and 28.285s -- each one ending
+    almost exactly when a CONCURRENT `add_records()` 20,000-row insert
+    (a real, long-held-open write transaction -- insert_many() only
+    commits once, at the very end) finished. That's a real, converging
+    signal that SOMETHING inside this function blocks behind a
+    concurrent writer, on Gal's real machine, even with
+    `check_wal_bloat=False` (which already rules out
+    `_checkpoint_if_wal_already_bloated()` below as the cause for these
+    four pure-read callers).
+
+    Checked, not guessed, against every candidate this function's own
+    history already flags as capable of exactly this (`PRAGMA
+    auto_vacuum=INCREMENTAL`/v4.9.12, the automerge INSERT/v4.9.72, the
+    schema_version INSERT/v4.9.12) -- all three are already read-first
+    guarded and, on an established database like Gal's, should be
+    skipped entirely. Benchmarked directly against this real function
+    (not a guess): a genuine held-open writer transaction (real
+    `LogStore.insert_many()`-shape, via `_insert_row()` + a deliberate
+    sleep before `commit()`) concurrent with a real `connect(db_path,
+    check_wal_bloat=False)` call, on an already-established database --
+    returned in 0.001s, no blocking reproduced at all, at this project's
+    own (Linux, small-database) sandbox scale. This matches the exact
+    same pattern as v4.9.148's own GIL-fairness and DDL-lock benchmarks:
+    real, but not reproducible from here.
+
+    Rather than guess which of the several statements below (bare
+    `sqlite3.connect()`, the two `auto_vacuum` calls, `journal_mode=WAL`,
+    `synchronous=NORMAL`, `foreign_keys=ON`, `executescript(_DDL)`, or
+    the automerge/schema_version/column-backfill checks after it) is the
+    real culprit on Gal's actual Windows machine -- SQLite's file-locking
+    implementation genuinely differs between Windows (mandatory
+    LockFileEx-based locking) and Linux (advisory fcntl-based locking),
+    so a sandbox benchmark here proving "not reproduced" is real evidence
+    of a Linux/Windows difference, not evidence the mechanism itself
+    isn't real -- this function now times each segment individually and
+    logs ONE consolidated breakdown, but ONLY when the whole call takes
+    long enough to matter (matching every other diagnostic log line in
+    this project: purely additive, silent in the fast/normal case). The
+    NEXT time this happens on Gal's real machine, the breakdown will show
+    exactly which segment ate the time, closing this out for real instead
+    of guessing at a fix."""
+    connect_started = time.perf_counter()
     conn = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_SECONDS)
+    open_elapsed = time.perf_counter() - connect_started
     conn.row_factory = sqlite3.Row
     # auto_vacuum=INCREMENTAL only takes effect on a database with no tables yet (or after a
     # full VACUUM) -- setting it here means retention deletions can later reclaim real disk
@@ -533,10 +580,14 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
     # generous `timeout=` above is now a safety net for genuine remaining
     # contention (actual concurrent writes), not a band-aid over this
     # entirely avoidable one.
+    t0 = time.perf_counter()
     current_auto_vacuum = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
     if current_auto_vacuum != 2:  # 2 == INCREMENTAL; 0 == NONE (the default on a fresh db)
         conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    auto_vacuum_elapsed = time.perf_counter() - t0
+    t0 = time.perf_counter()
     conn.execute("PRAGMA journal_mode=WAL")   # readers (UI) don't block the writer (ingestion)
+    journal_mode_elapsed = time.perf_counter() - t0
     # v4.9.67 (2026-08-24, Gal: "we must somehow improve the ingest speed
     # and duration"). SQLite's `synchronous` pragma defaults to FULL
     # regardless of journal_mode -- switching to WAL above does NOT
@@ -557,11 +608,17 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
     # writeups -- never a corruption report). Applies to every connection
     # (search, store, alerts, detection) uniformly, same as journal_mode
     # above.
+    t0 = time.perf_counter()
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    sync_and_fk_elapsed = time.perf_counter() - t0
+    t0 = time.perf_counter()
     if check_wal_bloat:
         _checkpoint_if_wal_already_bloated(conn, db_path)
+    wal_bloat_check_elapsed = time.perf_counter() - t0
+    t0 = time.perf_counter()
     conn.executescript(_DDL)
+    ddl_elapsed = time.perf_counter() - t0
     # v4.9.72: same avoidable-lock idiom as the auto_vacuum and
     # schema_version checks in this function -- `INSERT INTO
     # log_records_fts(log_records_fts, rank) VALUES('automerge', N)` is a
@@ -572,6 +629,7 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
     # whole-database-file setting (stored in the shadow table, not
     # per-connection) -- read first, and only pay for the write (and
     # whatever wait it needs) when it's not already at the target value.
+    t0 = time.perf_counter()
     current_automerge = conn.execute(
         "SELECT v FROM log_records_fts_config WHERE k = 'automerge'"
     ).fetchone()
@@ -580,6 +638,7 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
             "INSERT INTO log_records_fts(log_records_fts, rank) VALUES('automerge', ?)",
             (_FTS_AUTOMERGE_TARGET,),
         )
+    automerge_elapsed = time.perf_counter() - t0
     # v4.9.12: same avoidable-lock pattern as the auto_vacuum fix above, on
     # the very next line down from it -- `INSERT OR IGNORE` still has to
     # acquire the writer lock to even ATTEMPT the write, even though the
@@ -590,12 +649,15 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
     # blocked/timed out, while a plain SELECT to check first did not. Same
     # fix, same reasoning: check first (non-blocking), only pay for the
     # write (and whatever wait it needs) when the row is genuinely missing.
+    t0 = time.perf_counter()
     row = conn.execute("SELECT 1 FROM schema_meta WHERE key = 'schema_version'").fetchone()
     if row is None:
         conn.execute(
             "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
+    schema_version_elapsed = time.perf_counter() - t0
+    t0 = time.perf_counter()
     # v4.9.73: add the is_reference_file COLUMN here (unconditionally, every
     # connect()) -- but deliberately NOT its backfill or its index, which
     # both stay lazy in ensure_reference_file_index() below. The distinction
@@ -647,7 +709,28 @@ def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:
         except sqlite3.OperationalError as exc:
             if "duplicate column name" not in str(exc):
                 raise  # some other, genuinely unexpected failure -- don't swallow it
+    column_backfills_elapsed = time.perf_counter() - t0
+    t0 = time.perf_counter()
     conn.commit()
+    commit_elapsed = time.perf_counter() - t0
+    # v4.9.150: see this function's own docstring above for the full
+    # real-evidence writeup this exists to close out. Deliberately silent
+    # in the ordinary (fast) case -- this only fires when the WHOLE call
+    # took long enough to actually matter, same threshold/shape as every
+    # other purely-additive diagnostic in this project (thread scheduling
+    # delay, SearchService() construction time, signal delivery delay).
+    total_elapsed = time.perf_counter() - connect_started
+    if total_elapsed > 1.0:
+        logger.warning(
+            "connect: took %.3fs total -- breakdown: open=%.3fs auto_vacuum=%.3fs "
+            "journal_mode=%.3fs synchronous+foreign_keys=%.3fs wal_bloat_check=%.3fs "
+            "executescript(DDL)=%.3fs automerge=%.3fs schema_version=%.3fs "
+            "column_backfills=%.3fs commit=%.3fs (db_path=%r check_wal_bloat=%s)",
+            total_elapsed, open_elapsed, auto_vacuum_elapsed, journal_mode_elapsed,
+            sync_and_fk_elapsed, wal_bloat_check_elapsed, ddl_elapsed, automerge_elapsed,
+            schema_version_elapsed, column_backfills_elapsed, commit_elapsed,
+            db_path, check_wal_bloat,
+        )
     return conn
 
 

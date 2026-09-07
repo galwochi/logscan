@@ -42,9 +42,19 @@ These tests use real, file-backed databases (tmp_path, not ":memory:") --
 this whole class of bug has no meaning for an in-memory, single-
 connection-only database.
 
+v4.9.150 (2026-09-07) adds two more tests, covering connect()'s new
+per-segment timing breakdown -- see that function's own docstring for the
+real evidence that motivated it (SearchWorker's "SearchService()
+construction took" diagnostic, from v4.9.148, has since logged two
+genuinely large numbers -- 12.324s and 28.285s -- each ending almost
+exactly when a concurrent add_records() insert finished, with no way to
+tell which of connect()'s several statements actually ate that time).
+
 Run with: python -m pytest tests/test_connect_lock_avoidance.py -v
 """
 
+import logging
+import re
 import sqlite3
 import threading
 import time
@@ -175,6 +185,87 @@ def test_a_genuinely_fresh_database_still_gets_correctly_initialized(tmp_path):
         assert version_row["value"] == str(schema.SCHEMA_VERSION)
     finally:
         conn.close()
+
+
+# ==== v4.9.150: connect() now times each of its own internal segments,
+# logging ONE consolidated breakdown -- but only when the whole call
+# genuinely takes long enough to matter -- see connect()'s own docstring
+# for the real-evidence writeup this exists to close out (Gal's own
+# logscan.log: "SearchService() construction took" 12.324s/28.285s, each
+# ending almost exactly when a concurrent add_records() insert finished,
+# with no way to tell WHICH of connect()'s several statements actually ate
+# that time from that single number alone). ====
+
+def test_fast_connect_does_not_log_a_breakdown(tmp_path, caplog):
+    """The ordinary (fast) case must stay exactly as quiet as every other
+    purely-additive diagnostic in this project (thread scheduling delay,
+    SearchService() construction time, signal delivery delay) -- this
+    guards against the new instrumentation becoming log spam on every
+    single connect() call, which happens on every search, every
+    context_lines lookup, every ranked-issues/alerts/dashboard fetch."""
+    db_path = str(tmp_path / "fast_connect.db")
+    caplog.set_level(logging.INFO, logger="logscan.logscan_desktop_app._vendored_storage.schema")
+    caplog.clear()
+
+    schema.connect(db_path).close()  # first-ever connect -- does real setup work, still fast
+    schema.connect(db_path).close()  # second connect -- the ordinary, already-initialized case
+
+    matches = [r for r in caplog.records if r.message.startswith("connect: took")]
+    assert matches == [], f"connect() logged a slow-call breakdown despite being fast: {matches}"
+
+
+def test_slow_connect_logs_a_consolidated_per_segment_breakdown(tmp_path, monkeypatch, caplog):
+    """Confirms the new breakdown actually fires, and names the real slow
+    segment, when connect() genuinely takes long enough to matter. Rather
+    than guess which of connect()'s several real statements to force slow
+    (a real held-open-writer benchmark against this exact function did NOT
+    reproduce any blocking at this project's own sandbox scale -- see
+    connect()'s own docstring), this makes ONE segment
+    (`_checkpoint_if_wal_already_bloated`) genuinely take real wall-clock
+    time, and confirms the resulting log line both fires and correctly
+    attributes the delay to that segment specifically -- proving the
+    breakdown mechanism itself is correct and will name the real culprit
+    whichever segment turns out to be slow on Gal's own machine."""
+    db_path = str(tmp_path / "slow_connect.db")
+    schema.connect(db_path).close()  # first connect -- establish the schema for real
+
+    def _slow_fake(conn, db_path):
+        time.sleep(1.2)
+
+    monkeypatch.setattr(schema, "_checkpoint_if_wal_already_bloated", _slow_fake)
+    caplog.set_level(logging.WARNING, logger="logscan.logscan_desktop_app._vendored_storage.schema")
+    caplog.clear()
+
+    conn = schema.connect(db_path, check_wal_bloat=True)
+    conn.close()
+
+    matches = [r for r in caplog.records if r.message.startswith("connect: took")]
+    assert len(matches) == 1, f"expected exactly one consolidated breakdown line, got {matches}"
+    message = matches[0].message
+
+    total_match = re.search(r"connect: took ([\d.]+)s total", message)
+    assert total_match is not None
+    assert float(total_match.group(1)) > 1.0, "the logged total must reflect the real >1s delay"
+
+    wal_bloat_match = re.search(r"wal_bloat_check=([\d.]+)s", message)
+    assert wal_bloat_match is not None
+    assert float(wal_bloat_match.group(1)) > 1.0, (
+        "the breakdown must attribute the delay to the segment that was actually slow "
+        "(wal_bloat_check), not just report an unattributed total"
+    )
+
+    # Every other segment named in the breakdown must still be present and
+    # small -- confirms this is a genuine per-segment breakdown, not just
+    # the total repeated under different labels.
+    for label in ("open", "auto_vacuum", "journal_mode", "synchronous+foreign_keys",
+                  "executescript(DDL)", "automerge", "schema_version",
+                  "column_backfills", "commit"):
+        segment_match = re.search(rf"{re.escape(label)}=([\d.]+)s", message)
+        assert segment_match is not None, f"breakdown is missing the {label!r} segment"
+        assert float(segment_match.group(1)) < 1.0, (
+            f"segment {label!r} unexpectedly slow ({segment_match.group(1)}s) -- "
+            "only wal_bloat_check was made artificially slow in this test"
+        )
 
 
 def test_busy_timeout_was_increased_again_for_v4_9_12(monkeypatch):
