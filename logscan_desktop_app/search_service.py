@@ -756,7 +756,28 @@ def _with_search_time_limit(method):
     etc.) via the `aborted` flag -- only an error that happened after the
     time limit actually tripped is turned into the friendly `QueryError`;
     anything else still propagates unchanged, exactly as it did before
-    this existed."""
+    this existed.
+
+    v4.9.151 (2026-09-07, real evidence -- Gal's own logscan.log): this
+    abort path used to raise `QueryError` with NO log line of its own at
+    all. `search()`'s own timing line (just above) only fires on a
+    SUCCESSFUL return, so an abort here left NOTHING in logscan.log to
+    explain it -- and explorer_view.py's `_on_query_error()` handler (the
+    only other place this could have been logged) never logged either,
+    unlike its sibling `_on_error()` just below it, which does. The
+    result: four real searches in Gal's own log hit this exact 90-second
+    limit and got silently converted to the friendly on-screen message,
+    while logscan.log showed only `_run_search: full filter->search->
+    render cycle took 90.011s` (and 90.008s/92.366s/90.129s) with nothing
+    to explain WHY -- indistinguishable, by log alone, from an unexplained
+    freeze, which is exactly what it looked like investigating this
+    cycle's log before finding this decorator. This was never a new
+    freeze: the window stays responsive throughout (search always runs on
+    SearchWorker's own background thread) -- but a log-only investigation
+    had no way to tell that apart from a genuine stall without reading
+    this source file. Logging it here, at the exact moment it's known
+    for certain this is OUR deliberate abort (not a real lock conflict or
+    corruption), closes that gap for every future occurrence."""
 
     def wrapper(self, *args, **kwargs):
         conn = self.store.connection
@@ -775,6 +796,25 @@ def _with_search_time_limit(method):
             return method(self, *args, **kwargs)
         except sqlite3.OperationalError as exc:
             if aborted:
+                elapsed = time.perf_counter() - started
+                # Positional call shape matches search()'s own call to
+                # _search() exactly (query_text, severities, sources, tags,
+                # since, until, limit) -- defensive .get()/indexing so a
+                # future signature change can't turn this diagnostic line
+                # itself into a crash.
+                query_text = args[0] if len(args) > 0 else kwargs.get("query_text")
+                severities = args[1] if len(args) > 1 else kwargs.get("severities")
+                sources = args[2] if len(args) > 2 else kwargs.get("sources")
+                tags = args[3] if len(args) > 3 else kwargs.get("tags")
+                since = args[4] if len(args) > 4 else kwargs.get("since")
+                until = args[5] if len(args) > 5 else kwargs.get("until")
+                logger.warning(
+                    "search: ABORTED after %.3fs -- matched too much data within the "
+                    "%.0fs time limit (severities=%s sources=%s tags=%s since=%s until=%s "
+                    "query=%r); shown to the user as a friendly error, not a freeze -- "
+                    "see _SEARCH_TIME_LIMIT_SECONDS's own comment",
+                    elapsed, _SEARCH_TIME_LIMIT_SECONDS, severities, sources, tags, since, until, query_text,
+                )
                 raise QueryError(
                     "This search matched too much data to complete quickly -- "
                     "try narrowing the time range or filters, then search again."

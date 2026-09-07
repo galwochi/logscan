@@ -242,6 +242,29 @@ def test_invalid_query_shows_an_error_and_does_not_crash(qtbot, tmp_path):
     assert "AND" in explorer.query_error_label.text() or "search term" in explorer.query_error_label.text()
 
 
+def test_invalid_query_on_the_memory_bypass_path_logs_it(qtbot, tmp_path, caplog):
+    """v4.9.151: the ":memory:" synchronous QueryError branch in
+    _start_search() used to catch and display the error with NO log line
+    at all -- see search_service.py's _with_search_time_limit and this
+    same file's real-database sibling test just below for the real
+    evidence (Gal's own logscan.log showed the 90-second search time
+    limit tripping four times with nothing in the log to explain why).
+    Confirms this exact branch (every test in this file hits it by
+    default, via conftest.py's `:memory:` fixture) now logs it too."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    explorer = win._views["explorer"]
+    _ingest(win, qtbot, tmp_path)
+
+    caplog.set_level(logging.INFO, logger="logscan")
+    caplog.clear()
+    explorer.search_box.setText("severity:ERROR AND")
+    QTest.keyClick(explorer.search_box, Qt.Key.Key_Return)
+
+    matches = [r for r in caplog.records if "query_error shown to user" in r.message]
+    assert matches, "the :memory: QueryError branch must log that it happened, not just show it on screen"
+
+
 def test_time_preset_all_time_then_last_1_hour_narrows_results(qtbot, tmp_path):
     win = MainWindow()
     qtbot.addWidget(win)
@@ -684,6 +707,33 @@ def test_run_search_against_a_real_database_still_surfaces_query_errors(qtbot, t
 
     assert not explorer.query_error_label.isHidden()
     assert explorer.results_table.rowCount() == 0
+
+
+def test_query_error_on_the_real_worker_path_logs_it(qtbot, tmp_path, caplog):
+    """v4.9.151: same fix as the ":memory:" sibling test above, for the
+    real (non-":memory:") ContextLinesWorker-equivalent path --
+    `_on_query_error()`, connected to SearchWorker.query_error -- which
+    used to log nothing at all, unlike its sibling `_on_error()`."""
+    db_path = str(tmp_path / "real_query_error_logged.db")
+    path = tmp_path / "sample.log"
+    path.write_text(_SAMPLE_LOG, encoding="utf-8")
+    seed = SearchService(db_path=db_path)
+    seed.add_records(ingest_file(str(path)).records)
+    seed.close()
+
+    service = SearchService(db_path=db_path)
+    explorer = ExplorerView(search_service=service)
+    qtbot.addWidget(explorer)
+    _wait_for_search(qtbot, explorer)  # let __init__'s own initial search land first
+
+    caplog.set_level(logging.INFO, logger="logscan")
+    caplog.clear()
+    explorer.search_box.setText("severity:ERROR AND")  # invalid syntax
+    QTest.keyClick(explorer.search_box, Qt.Key.Key_Return)
+    _wait_for_search(qtbot, explorer)
+
+    matches = [r for r in caplog.records if "query_error shown to user" in r.message]
+    assert matches, "the real-worker QueryError path must log that it happened, not just show it on screen"
 
 
 def test_run_search_while_already_in_flight_defers_instead_of_starting_a_second_worker(qtbot, tmp_path):

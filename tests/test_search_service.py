@@ -2665,6 +2665,42 @@ def test_search_time_limit_aborts_a_runaway_query_with_a_friendly_error(monkeypa
     assert elapsed < 5.0, f"expected an abort near the 0.05s limit, took {elapsed:.2f}s -- was it actually enforced?"
 
 
+def test_search_time_limit_abort_logs_a_warning_with_the_real_query_detail(monkeypatch, caplog):
+    """v4.9.151 (real evidence -- Gal's own logscan.log): before this, an
+    abort here logged NOTHING at all -- the only trace left in
+    logscan.log was explorer_view.py's own generic "_run_search: full
+    ... cycle took 90.011s" line, indistinguishable from an unexplained
+    freeze without reading this source file. Confirms the abort path now
+    logs a WARNING naming the real elapsed time and the query detail that
+    was actually running when it tripped -- using search()'s own real
+    positional call shape (query_text, severities, sources, tags, since,
+    until), not the bare no-args call the test just above this one uses."""
+    import logscan_desktop_app.search_service as search_service_module
+
+    monkeypatch.setattr(search_service_module, "_SEARCH_TIME_LIMIT_SECONDS", 0.05)
+    service = SearchService(db_path=":memory:")
+
+    @search_service_module._with_search_time_limit
+    def _pathologically_slow(self, query_text, severities, sources, tags, since, until):
+        return self.store.connection.execute(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) "
+            "SELECT COUNT(*) FROM cnt"
+        ).fetchone()
+
+    caplog.set_level(logging.WARNING, logger="logscan")
+    caplog.clear()
+    with pytest.raises(QueryError, match="too much data"):
+        _pathologically_slow(service, "some query", ["ERROR"], None, None, "2026-08-01", "2026-08-02")
+
+    matches = [r for r in caplog.records if "search: ABORTED after" in r.message]
+    assert len(matches) == 1, f"expected exactly one abort warning, got {caplog.records}"
+    message = matches[0].message
+    assert "severities=['ERROR']" in message
+    assert "since=2026-08-01" in message
+    assert "until=2026-08-02" in message
+    assert "'some query'" in message
+
+
 def test_search_time_limit_does_not_affect_a_normal_fast_search(monkeypatch):
     """The safety net must be invisible to ordinary searches -- even with
     a deliberately tiny limit, a query that finishes well within it must

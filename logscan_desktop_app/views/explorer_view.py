@@ -1321,6 +1321,10 @@ class ExplorerView(QWidget):
             try:
                 result = self._search_service.search(**params)
             except QueryError as exc:
+                # v4.9.151: same "log it, don't leave logscan.log silent
+                # about why" fix as the real-worker `_on_query_error()`
+                # below -- see that function's own comment.
+                logger.info("_run_search: query_error shown to user: %s", exc)
                 self.query_error_label.setText(str(exc))
                 self.query_error_label.setVisible(True)
                 self._show_results([], 0)
@@ -1361,6 +1365,19 @@ class ExplorerView(QWidget):
             self._finish_search()
 
         def _on_query_error(message: str) -> None:
+            # v4.9.151 (real evidence -- Gal's own logscan.log): this
+            # handler used to log nothing at all, unlike its sibling
+            # _on_error() just below -- so the ONE line logscan.log ever
+            # showed for this outcome was the generic "_run_search: full
+            # ... cycle took 90.011s" from _finish_search(), with nothing
+            # to say WHY, or that this was the (working-as-designed)
+            # 90-second search time limit rather than an unexplained
+            # freeze. search_service.py's own _with_search_time_limit now
+            # also logs the real query/timing detail at the moment it
+            # aborts; this line is the view-level confirmation that the
+            # friendly message was actually shown to the user, matching
+            # _on_error()'s own existing pattern.
+            logger.info("_run_search: query_error shown to user: %s", message)
             self.query_error_label.setText(message)
             self.query_error_label.setVisible(True)
             self._show_results([], 0)
