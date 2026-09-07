@@ -6,6 +6,17 @@ and test_shell_navigation.py -- these tests focus on what's new: real
 ranked issues, real detail-panel lookups against actually-stored records,
 and auto-refresh when a new file finishes ingesting.
 
+v4.9.149 (2026-09-07) adds
+`test_issue_detail_context_lines_uses_background_worker_for_a_real_db` --
+covers the fix described in issues_view.py's own module docstring update
+and `_context_lines_records()`'s docstring (the detail panel's
+context-lines lookup used to block the UI thread synchronously; now
+mirrors explorer_view.py's own ContextLinesWorker-backed version). Every
+other test in this file uses `SearchService(db_path=":memory:")`, which
+takes the direct-call bypass branch and would never exercise, or catch a
+regression back out of, the new background-worker path -- this is the
+only test in the file that uses a real file-backed db for that reason.
+
 Run with: python -m pytest tests/test_issues_view.py -v
 """
 
@@ -197,6 +208,63 @@ def test_clicking_a_real_issue_row_logs_which_issue_was_clicked(qtbot, tmp_path,
     # would use as this issue's heading -- both start with this prefix.
     assert "java.lang.Exception" in matches[0].message
     assert "1x occurrences" in matches[0].message
+
+
+# ==== v4.9.149: the detail panel's context-lines lookup now runs off the
+# UI thread for a real (file-backed) database, mirroring the ContextLines
+# Worker fix v4.9.13 already applied to Explorer's equivalent click path
+# -- see issues_view.py's `_context_lines_records()` for the real-evidence
+# writeup (a genuine 16.482s block on [MainThread], root-caused via Gal's
+# own logscan.log, direct confirmation this view had the exact same
+# never-fixed gap) ====
+
+def test_issue_detail_context_lines_uses_background_worker_for_a_real_db(qtbot, tmp_path):
+    """Every other test in this file uses `SearchService(db_path=":memory:")`,
+    which takes `_context_lines_records()`'s direct-call bypass branch (the
+    same branch this method used unconditionally before this fix) -- so
+    none of them would ever exercise, or catch a regression back out of,
+    the new ContextLinesWorker + nested-QEventLoop path. This test uses a
+    REAL file-backed db specifically to force that path, with enough
+    nearby log lines that `context_lines()` returns real surrounding
+    context (not the <=1-row placeholder fallback), and confirms the
+    detail panel ends up showing that real data end-to-end -- proving the
+    background lookup actually completed and its result made it back to
+    the UI, not just that it didn't crash or hang."""
+    db_path = str(tmp_path / "issues_real.db")
+    service = SearchService(db_path=db_path)
+    detection = DetectionService(service)
+    lines = [
+        _log_line(BASE, "INFO", "connection pool warming up"),
+        _log_line(
+            BASE + timedelta(seconds=1), "ERROR", "java.lang.Exception: timeout calling gateway",
+            stack=["com.example.Foo.bar(Foo.java:10)"],
+        ),
+        _log_line(BASE + timedelta(seconds=2), "INFO", "retrying request"),
+    ]
+    result = _ingest(tmp_path, "payment-service.log", lines)
+    file_path = str((tmp_path / "payment-service.log").resolve())
+    service.add_records(result.records)
+
+    view = IssuesView(detection_service=detection, search_service=service)
+    qtbot.addWidget(view)
+    # A real (non-":memory:") db_path also makes `_rebuild()` itself
+    # genuinely async (US-84/v4.9.128 -- RankedIssuesWorker on a
+    # background thread, `__init__` returns before it's done), unlike
+    # every other test in this file, which uses ":memory:" and gets a
+    # populated list synchronously. Wait for the real list to land before
+    # clicking into it.
+    qtbot.waitUntil(lambda: view.issues_list.count() > 0, timeout=5000)
+    view._on_row_clicked(view.issues_list.item(0))
+
+    source_path_label = view.detail_panel.findChild(QWidget, "issue-source-path-label")
+    assert source_path_label is not None
+    assert file_path in source_path_label.text()
+
+    context_text_edit = view.detail_panel.findChild(QWidget, "issue-context-lines")
+    assert context_text_edit is not None
+    rendered = context_text_edit.toPlainText()
+    assert "connection pool warming up" in rendered
+    assert "retrying request" in rendered
 
 
 def test_clicking_a_placeholder_issue_row_is_also_logged(qtbot, caplog):

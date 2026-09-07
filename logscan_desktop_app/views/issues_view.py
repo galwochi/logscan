@@ -25,19 +25,29 @@ those come from one representative real occurrence (US-09's Issue tracks
 every occurrence's record id in `record_ids`; the first one is used as
 the representative), looked up via the same SearchService the rest of
 the app already uses, not synthetic sample text.
+
+v4.9.149 (2026-09-07, real evidence -- root-caused via Gal's own
+logscan.log): that detail-panel context-lines lookup used to run fully
+synchronously on the UI thread, exactly the freeze class v4.9.13 already
+root-caused and fixed for Log Explorer's own row-click path -- it was
+just never applied here, since this view's own detail panel/click-through
+was added separately. See `_context_lines_records()` below for the real
+numbers and the fix (mirrors explorer_view.py's own worker-backed version
+exactly).
 """
 
 from __future__ import annotations
 
 import os
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEventLoop, Qt, Signal
 from PySide6.QtWidgets import QFrame, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
 
 from logscan_desktop_app._vendored_ranking import IssueScore
 from logscan_desktop_app.app_logging import get_logger
+from logscan_desktop_app.context_lines_worker import ContextLinesWorker
 from logscan_desktop_app.detection_service import DetectionService
 from logscan_desktop_app.ingested_store import IngestedStore
 from logscan_desktop_app.ranked_issues_worker import RankedIssuesWorker
@@ -451,7 +461,7 @@ class IssuesView(QWidget):
                 _SAMPLE_OCCURRENCE_TIMESTAMP, issue.highest_severity or "UNKNOWN", _SAMPLE_OCCURRENCE_SOURCE,
                 issue.sample_message or "",
             )
-        rows = self._search_service.context_lines(record["source"], record["line_number"])
+        rows = self._context_lines_records(record["source"], record["line_number"])
         if len(rows) <= 1:
             return sample_context_lines(
                 _SAMPLE_OCCURRENCE_TIMESTAMP, issue.highest_severity or "UNKNOWN", _SAMPLE_OCCURRENCE_SOURCE,
@@ -467,6 +477,71 @@ class IssuesView(QWidget):
             )
             for r in rows
         ]
+
+    def _context_lines_records(self, source_path: str, line_number: int) -> List[Dict]:
+        # v4.9.149 (2026-09-07, AC per Gal: real logscan.log --
+        # "context_lines: 301 records in 16.482s" logged on [MainThread],
+        # 17s after "Issues: row clicked", the exact click->freeze gap).
+        # Root cause: this method used to call
+        # `self._search_service.context_lines(...)` directly, fully
+        # synchronously, on whatever thread calls `_render_real_detail()`
+        # -- the Qt UI thread, since it's reached from `itemClicked`. That
+        # is EXACTLY the freeze v4.9.13 already root-caused and fixed for
+        # Log Explorer's equivalent click path (see
+        # context_lines_worker.py's own module docstring for that original
+        # incident -- 47.175s blocking the UI thread, Windows marking the
+        # window "(Not Responding)") -- but the fix was only ever applied
+        # to explorer_view.py's `_context_lines_records()`. Issues view's
+        # own detail panel (added after v4.9.13, for US-09/US-11's
+        # clustered-issue click-through) grew its own separate
+        # `_context_lines_for()` that called `context_lines()` directly
+        # and was never updated to match. Same query, same
+        # SearchService.context_lines() cost profile, same UI-thread
+        # click handler shape -- there was never a reason for these two
+        # views to behave differently here.
+        #
+        # Fix: mirror explorer_view.py's `_context_lines_records()`
+        # exactly -- same ContextLinesWorker (a background QThread that
+        # opens its own connection to the same on-disk db_path), same
+        # nested-QEventLoop wait (so this call still returns
+        # synchronously to its caller, but the actual SQL now runs off
+        # the UI thread -- Qt's event loop keeps pumping while `loop.exec()`
+        # waits, instead of the whole window going unresponsive), same
+        # ":memory:" bypass (a worker thread opening its own connection to
+        # ":memory:" would see a separate, empty database -- production
+        # never hits this, only tests, which all use `:memory:` today),
+        # and the same explicit deleteLater()-after-wait() care that
+        # fixed v4.9.12's "SearchWorker already deleted" crash for
+        # search_worker.py (that same race is just as possible here).
+        if self._search_service.db_path == ":memory:":
+            return self._search_service.context_lines(source_path, line_number)
+
+        worker = ContextLinesWorker(self._search_service.db_path, source_path, line_number, self)
+        outcome: Dict[str, object] = {}
+        loop = QEventLoop(self)
+
+        def _on_ok(records) -> None:
+            outcome["records"] = records
+            loop.quit()
+
+        def _on_error(message: str) -> None:
+            outcome["error"] = message
+            loop.quit()
+
+        worker.finished_ok.connect(_on_ok)
+        worker.error.connect(_on_error)
+        worker.start()
+        loop.exec()
+        worker.wait()
+        worker.deleteLater()
+
+        if "error" in outcome:
+            logger.warning(
+                "_context_lines_records: background lookup failed unexpectedly (%s) -- showing no surrounding context",
+                outcome["error"],
+            )
+            return []
+        return outcome["records"]
 
     def _render_placeholder_detail(self, issue) -> None:
         self._clear_detail()
