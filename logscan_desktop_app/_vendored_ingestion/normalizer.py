@@ -1439,6 +1439,14 @@ class Normalizer:
             # network_connection_csv_row/proxy_server_csv_row above.
             raw_message = f"Accessed {header.get('uri_path')}"
 
+        if record.format == "cloud_based_services_csv_row":
+            # cloud_based_services_csv_row (parsers.py, US-102): no
+            # free-text message field at all -- this is a fully structured
+            # audit-log row (service/user/operation). Same "build a clean,
+            # readable recombination" precedent as network_connection_csv_
+            # row/proxy_server_csv_row above.
+            raw_message = f"{header.get('user')} {header.get('operation')} on {header.get('service_name')}"
+
         if record.format == "proxifier_status_line" and header.get("message") is None:
             # proxifier_status_line (parsers.py, US-87): the
             # "(Automatic DNS mode detection) ..." branch has no

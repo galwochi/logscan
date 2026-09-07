@@ -3054,6 +3054,62 @@ LOG_FORMATS.extend([
         r'"(?P<uri_path>[^"]*)"$')),
 ])
 
+# US-102 (2026-09-07, per Gal: real `CloudBased_Services_logs.csv` and
+# `cloud_service_log.csv` uploads plus a fresh logscan.log and a screenshot
+# of Log Explorer showing `Cloud-Based_Services_logs.csv` rows at N/A
+# severity with raw CSV text as the message, asking: "Please open US to
+# add support in cloud_based_services_logs logs formats"). Confirmed
+# directly (ingest_file() against BOTH real files before writing anything):
+# `cloud_service_log.csv` ALREADY matches `network_connection_csv_row`
+# (US-95) exactly -- 98/99 lines recognized, only its header stays
+# unrecognized, same as expected -- no code change needed for that file.
+# `CloudBased_Services_logs.csv` is the genuine new gap: 100% unrecognized
+# (52/52 lines, including the header) before this fix.
+#
+# Real shape, confirmed against the complete file (51 real data lines, 1
+# genuinely malformed/truncated trailing line -- "ervice3,User9,READ",
+# missing its timestamp and the first few characters of "Service3" --
+# left honestly unrecognized rather than force-matched, same "don't
+# rescue a truly malformed line" discipline as every other format here):
+# `Timestamp,ServiceName,User,Operation`, e.g. `2023-11-21 19:27:22,
+# Service1,User5,DELETE`. `Operation` is a real, closed set in this
+# sample: exactly READ/WRITE/DELETE, 0 other values.
+#
+# `operation` is DELIBERATELY tightened to that closed set (not left open
+# as `\w+`) -- a real collision was caught while cross-checking this
+# format's own test file against every other CSV format's test file: with
+# `operation` left open, this format's own permissive `service_name`/
+# `user` (`[^,]+`, `[^,]+`) fields happily also matched
+# `authentication_log_csv_row`'s (US-85) own deliberately-malformed
+# negative-test lines (`...,Fingerprint,Success` -- an auth_method/status
+# combination NOT in that format's own closed enum, meant to stay
+# unrecognized) once `operation`'s `\w+` swallowed the single-word
+# "Success"/"Failure" values. Tightening `operation` to READ|WRITE|DELETE
+# closes that gap -- this format's own real data never has anything else,
+# and this is the exact same "closed enum where a genuine collision risk
+# exists" precedent as `authentication_log_csv_row`'s own `auth_method`/
+# `status` fields, `os_event_csv_row`'s `event` field, and `network_
+# security_csv_row`'s `action` field -- vs. `syslog_csv_row`'s `facility`
+# field (US-99), which stayed open because no such collision risk was
+# ever found for it.
+#
+# Registered LAST (appended after every other CSV format in this file) --
+# `service_name`/`user` stay generically `[^,]+` (no collision found for
+# those specifically), and `LOG_FORMATS` is matched in list order, first
+# match wins, so every more specific, earlier-registered format still
+# gets first shot at its own real lines. Confirmed directly: this
+# format's own test file run together with EVERY other CSV format's test
+# file in this project (see this format's own tests/test_cloud_based_
+# services_csv_format.py for the full sweep), 0 cross-contamination in
+# either direction after the `operation` tightening above.
+LOG_FORMATS.extend([
+    ("cloud_based_services_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<service_name>[^,]+),"
+        r"(?P<user>[^,]+),"
+        r"(?P<operation>READ|WRITE|DELETE)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""
