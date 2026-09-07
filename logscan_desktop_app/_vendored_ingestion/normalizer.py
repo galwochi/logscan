@@ -1381,6 +1381,18 @@ class Normalizer:
             if hostname and event_name:
                 raw_message = f"[{hostname}] [{event_name}] {header.get('message')}"
 
+        if record.format == "syslog_csv_row":
+            # syslog_csv_row (parsers.py, US-99): the default
+            # `raw_message = header.get("message")` already picks up the
+            # real free-text message correctly -- this block only keeps
+            # device_ip/facility visible/searchable too, same "don't lose
+            # real captured information" precedent as os_event_csv_row/
+            # windows_cbs_log_row above.
+            device_ip = header.get("device_ip")
+            facility = header.get("facility")
+            if device_ip and facility:
+                raw_message = f"[{device_ip}] [{facility}] {header.get('message')}"
+
         if record.format == "awsctd_api_call_sequence":
             # awsctd_api_call_sequence (parsers.py, US-92): this format
             # has no free-text message field at all -- the default
@@ -1396,6 +1408,36 @@ class Normalizer:
             # already made for zeek_modbus_data_row/proxifier_process_event
             # above.
             raw_message = header.get("label")
+
+        if record.format == "hdfs_log_key_sequence_labeled_row":
+            # hdfs_log_key_sequence_labeled_row (parsers.py, US-100): the
+            # default fallback would show the raw line verbatim (sequence
+            # + trailing `,0`/`,1`) -- prefixing the real label makes the
+            # anomaly flag visible/scannable at a glance in the Message
+            # column instead of being buried at the end of a long number
+            # sequence, same "keep real captured information visible"
+            # precedent as os_event_csv_row/syslog_csv_row above. The raw
+            # sequence itself stays unchanged right after it -- nothing
+            # lost, same as awsctd_api_call_sequence's own message choice
+            # just above (that format substitutes a label FOR the
+            # sequence since it has a genuinely more readable label; this
+            # one keeps both, since the sequence itself is this format's
+            # only real content). Its unlabeled sibling,
+            # `hdfs_log_key_sequence_row` (no `label` group at all), gets
+            # no override here -- the default `raw_message = event.raw_text`
+            # fallback already shows the real sequence content, which is
+            # that format's only real content anyway.
+            raw_message = f"[label={header.get('label')}] {header.get('sequence')}"
+
+        if record.format == "edgar_csv_row":
+            # edgar_csv_row (parsers.py, US-101): no free-text message field
+            # at all -- this is a fully structured access-log row (just a
+            # timestamp + accessed URI path). Deliberately NOT prefixed with
+            # an HTTP method like "GET" -- this dataset never captures one,
+            # so inventing one would assert something not in the real data.
+            # Same "build a clean, readable recombination" precedent as
+            # network_connection_csv_row/proxy_server_csv_row above.
+            raw_message = f"Accessed {header.get('uri_path')}"
 
         if record.format == "proxifier_status_line" and header.get("message") is None:
             # proxifier_status_line (parsers.py, US-87): the
@@ -2570,6 +2612,28 @@ class Normalizer:
             elif "normal" in filename:
                 severity = Severity.INFO
 
+        if severity is Severity.UNKNOWN and record.format == "hdfs_log_key_sequence_labeled_row":
+            # hdfs_log_key_sequence_labeled_row (parsers.py, US-100): a
+            # real, genuine per-row binary anomaly label already in the
+            # data (confirmed 6,000/6,000 label=0/label=1 split across the
+            # complete real file, 0 other values) -- not guessed. Mapped
+            # using the EXACT same reasoning and outcome as this file's
+            # own awsctd_api_call_sequence block above, confirmed directly
+            # with Gal (AskUserQuestion, 2026-09-07, "WARN (Recommended)")
+            # before implementing: a dataset-flagged anomalous sequence is
+            # not necessarily a live incident, so WARN rather than ERROR/
+            # FATAL; label=0 -> INFO. `hdfs_log_key_sequence_row` (the
+            # unlabeled sibling format, no `label` group at all) has no
+            # equivalent block here and stays honestly UNKNOWN -- same
+            # "don't guess beyond real evidence" discipline as
+            # awsctd_api_call_sequence's own ambiguously-named
+            # `awsctd_train.txt` case just above.
+            label = header.get("label")
+            if label == "1":
+                severity = Severity.WARN
+            elif label == "0":
+                severity = Severity.INFO
+
         if severity is Severity.UNKNOWN and record.format == "proxifier_status_line":
             # proxifier_status_line (parsers.py, US-87): only reached for
             # the "(Automatic DNS mode detection) ..." branch -- the
@@ -2672,6 +2736,30 @@ class Normalizer:
                 severity = Severity.ERROR
             else:
                 severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "syslog_csv_row":
+            # syslog_csv_row (parsers.py, US-99): `severity_word` is one of
+            # the 8 real, standard RFC 5424 syslog severity level names,
+            # already present verbatim in the data -- not guessed. Mapped
+            # using that RFC's own well-documented meaning: Emergency/
+            # Alert/Critical (the 3 most severe "system unusable"/"take
+            # action immediately"/"critical condition" levels) -> FATAL;
+            # Error -> ERROR; Warning -> WARN; Notice/Informational (both
+            # routine, non-error conditions) -> INFO; Debug -> DEBUG. Any
+            # other/unexpected value is left honestly UNKNOWN rather than
+            # guessed at, same discipline as every other closed-enum
+            # severity mapping in this file.
+            severity_word = (header.get("severity_word") or "").strip().lower()
+            if severity_word in ("emergency", "alert", "critical"):
+                severity = Severity.FATAL
+            elif severity_word == "error":
+                severity = Severity.ERROR
+            elif severity_word == "warning":
+                severity = Severity.WARN
+            elif severity_word in ("notice", "informational"):
+                severity = Severity.INFO
+            elif severity_word == "debug":
+                severity = Severity.DEBUG
 
         tags: List[str] = []
         if _is_own_log_source(event.file_path or ""):

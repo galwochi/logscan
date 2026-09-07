@@ -2908,6 +2908,152 @@ LOG_FORMATS.extend([
         r"(?P<message>.*)$")),
 ])
 
+# US-99 (2026-09-07). Gal uploaded 8 files, several of which were already
+# covered by US-89/US-95/US-96 (Throughput.csv is expected to stay
+# unrecognized -- no severity/format signal exists in plain numeric data,
+# per US-89's own conclusion; virtualization_log.csv/switch_log_log_1.csv/
+# Proxy_Server_Logs_logs_1.csv all correctly matched network_connection_
+# csv_row/proxy_server_csv_row in this exact codebase -- confirmed directly
+# by re-running ingest_file() against every one of Gal's real uploaded
+# files before writing anything here, not assumed from the format names
+# alone) and asked "Please open US to add support in correct parsing for
+# the attached files." `Syslog_Data_logs.csv` (50 real data lines, 0
+# exceptions) was the one genuinely new gap among the CSV files --
+# confirmed 100% landing in `unrecognized` even against this file's own
+# current `LOG_FORMATS` table.
+#
+# Shape: `Timestamp,DeviceIP,Facility,Severity,Message` --
+# `2023-11-21 15:47:41,192.168.0.250,Local1,Emergency,Syslog message 0`.
+# `Facility` values in the real file are all `LocalN` (N=0-4) -- the
+# standard syslog "local use" facility names (RFC 5424 section 6.2.1) --
+# captured generically (`\w+`) rather than hardcoded to just those 5,
+# since a real syslog export can legitimately use any of the OTHER
+# standard facility names too (kern/user/mail/daemon/auth/cron/etc.) and
+# this field isn't used for severity derivation anyway, so there's no
+# collision risk in leaving it generic (unlike `os_event_csv_row`'s
+# `event` field, US-97, which WAS tightened after a real collision --
+# see that format's own comment above). `Severity`, by contrast, IS
+# tightened to the closed set of the 8 real, standard RFC 5424 severity
+# level NAMES (Emergency/Alert/Critical/Error/Warning/Notice/
+# Informational/Debug) -- not a guess: this is the complete, universally-
+# documented syslog severity vocabulary this exact field is drawn from,
+# the same "well-documented standard convention" precedent as US-96's
+# HTTP status codes, and tightening it avoids exactly the kind of
+# cross-format collision risk `os_event_csv_row`'s comment already warns
+# about for an unconstrained enum-shaped capture. `Message` is genuine
+# free text (`Syslog message N` in this sample, but the field itself is
+# real, not synthetic-only) -- captured as `.*` (last field), same
+# convention as `os_event_csv_row`'s own trailing message field.
+#
+# Registered here, after the US-95/96/97/98 block: its 5-comma-field
+# shape doesn't collide with any of those 4 (which are 4-, 5-, or
+# 7-field but none share BOTH this field count AND a closed-enum 4th
+# field) -- confirmed with a standalone cross-format match-order check
+# against all 5 new formats (this one plus the 4 from US-95/96/97/98)
+# before writing this, 0 cross-contamination in either direction.
+LOG_FORMATS.extend([
+    ("syslog_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<device_ip>[\d.]+),"
+        r"(?P<facility>\w+),"
+        r"(?P<severity_word>Emergency|Alert|Critical|Error|Warning|Notice|Informational|Debug),"
+        r"(?P<message>.*)$")),
+])
+
+# US-100 (2026-09-07). Same upload as US-99 above also included
+# `robust_log_train.csv` (12,000 real data lines) and `hdfs_train.txt`
+# (4,854 real data lines) -- confirmed real, public LogHub/DeepLog-style
+# "HDFS log-key sequence" training files: each row is a chunk of numeric
+# event-TEMPLATE IDs (not raw log text), e.g.
+# `5 5 5 22 11 9 11 9 11 9 26 26 26 23 23 23 21 21 21`. Fundamentally the
+# same "no real timestamp, no free-text message, no native severity" shape
+# already covered by this project's own US-92 (AWSCTD API-call-sequence
+# format) -- confirmed both real files land 100% in `unrecognized` against
+# this file's current `LOG_FORMATS` table before writing anything here.
+#
+# `robust_log_train.csv` (`Sequence,label` header) carries a real, genuine
+# per-row binary anomaly label (confirmed against the complete file: 6,000
+# label=0 rows, 6,000 label=1 rows, 0 other values, exactly 1 comma per
+# data row) -- a stronger, per-ROW real signal than US-92's own file-level
+# "_normal"/"_abnormal" filename heuristic. `hdfs_train.txt` has NO label
+# column at all (confirmed: 0 commas anywhere in the file) -- just bare
+# sequences, one per line, CRLF-terminated with a real trailing space
+# before the line ending on every one of its 4,854 lines (confirmed
+# directly; `(?: )?` below tolerates it the same way US-89's bare-CR fix
+# already established this project tolerates real, disclosed line-ending
+# quirks rather than treating them as corruption).
+#
+# Severity, confirmed directly with Gal (AskUserQuestion, since there's no
+# established precedent for a per-row dataset label the way US-92 already
+# had for its own file-level heuristic): "WARN (Recommended)" -- matching
+# US-92's own AWSCTD precedent exactly (a dataset-flagged anomaly is not
+# necessarily a live incident, so WARN rather than ERROR/FATAL). label=0
+# -> INFO. `hdfs_train.txt`'s rows (no label at all) stay honestly
+# UNKNOWN -- same "don't guess beyond real evidence" discipline as US-92's
+# own ambiguously-named `awsctd_train.txt` case.
+#
+# Two separate LOG_FORMATS entries (not one with an optional label group)
+# since the two real files' shapes are structurally disjoint -- a labeled
+# row always ends in a literal `,0`/`,1` a bare sequence line never has,
+# and a bare sequence line's own trailing-space-then-EOL never matches the
+# labeled shape's required comma -- confirmed with a standalone
+# cross-format check against both complete real files: 0 cross-
+# contamination, registration order between the two doesn't matter.
+LOG_FORMATS.extend([
+    ("hdfs_log_key_sequence_labeled_row", re.compile(
+        r"^(?P<sequence>\d+(?: \d+)*),(?P<label>0|1)$")),
+    # Requires >= 2 space-separated numbers (`(?: \d+)+`, not `*`) -- a real
+    # HDFS log-key sequence line is always a whole event-template trace
+    # (dozens of IDs), never a single bare integer. A lone number on its own
+    # line is inherently ambiguous with countless other single-number log
+    # lines elsewhere in real-world logs -- confirmed by a real regression
+    # caught in the full suite: this format, at `*`, falsely swallowed a
+    # standalone "42" line that
+    # `test_hadoop_yarn_container_killed_and_thread_dump_grouping.py`'s own
+    # `test_an_unrelated_bare_number_line_does_not_falsely_continue_as_a_
+    # thread_dump` relies on staying `unrecognized`. Tightened to `+` to
+    # require at least 2 numbers -- real sequence lines always have far more
+    # than 2, so this loses no real coverage.
+    ("hdfs_log_key_sequence_row", re.compile(
+        r"^(?P<sequence>\d+(?: \d+)+) ?$")),
+])
+
+# US-101 (2026-09-07): EDGAR full-text-search access-log format. Gal pasted
+# ~100+ real, verbatim data lines directly in his request plus a screenshot
+# of `log20250628.csv` (unzipped from a real 621,270,582-byte
+# `log20250628.zip`) ingesting as fully UNKNOWN-severity, and asked: "Please
+# open US to add parsing support in Edgar csv files." Confirmed public SEC
+# EDGAR full-text-search access-log dataset shape from the real pasted
+# sample: header row is `time,"uri_path"` -- asymmetric quoting even in the
+# HEADER itself (`time` bare, `"uri_path"` quoted) -- and every real DATA
+# row double-quotes BOTH fields:
+#   "2025-06-28T23:59:58.999-0400","/Archives/edgar/data/1174637/0001174637-04-000018.txt"
+# Timestamp is ISO8601 with a millisecond fraction and a non-colon-separated
+# numeric UTC offset (`.fff-ZZZZ`) -- confirmed this exactly matches the
+# EXISTING `_TIMESTAMP_FORMATS` entry already in normalizer.py
+# (`"%Y-%m-%dT%H:%M:%S.%f%z"`, originally added for US-82 honeypot formats:
+# `2014-09-27T05:04:46.363+0000`) -- no new timestamp format string needed.
+# `uri_path` is captured as `[^"]*` (not assuming no embedded commas/
+# specific path shape) so it safely captures up to its own closing quote
+# regardless of path content -- confirmed against the complete real pasted
+# sample, 0 exceptions, and the anchored `^"..."$` shape means this can
+# never accidentally match any of this project's OTHER quoted-field formats
+# (`network_connection_csv_row`, `proxy_server_csv_row`, etc. all start
+# unquoted, or with a different literal field before any quote) -- confirmed
+# via a standalone grep of every other `^"` -anchored pattern already in
+# this file, 0 collisions either direction.
+#
+# No severity signal exists in this data at all -- just a timestamp and an
+# accessed URI path, same shape as `network_connection_csv_row` (US-95) --
+# so this format stays honestly UNKNOWN throughout, same "don't guess beyond
+# real evidence" discipline as every UNKNOWN-severity CSV format already
+# shipped.
+LOG_FORMATS.extend([
+    ("edgar_csv_row", re.compile(
+        r'^"(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{4})",'
+        r'"(?P<uri_path>[^"]*)"$')),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""

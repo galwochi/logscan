@@ -980,7 +980,15 @@ class SearchService:
                 """,
                 (_fingerprint_key(source), size, mtime, time.time(), content_hash),
             )
-            self.store.connection.commit()
+            # 2026-09-07: same _commit_or_raise_disk_full() routing as
+            # record_resume_checkpoint()/clear_resume_checkpoint() -- see
+            # that method's own comment for the full writeup. Lowest-risk
+            # of the sites fixed this day (this method's own docstring
+            # notes the file's real records are already committed by the
+            # time this ever runs), fixed anyway for consistency: disk
+            # space can still be exhausted by something else on the same
+            # machine between that commit and this one.
+            self.store._commit_or_raise_disk_full()
         except sqlite3.ProgrammingError:
             logger.warning(
                 "record_file_fingerprint: database already closed (window closed mid-import) -- "
@@ -1194,7 +1202,28 @@ class SearchService:
                 """,
                 (_fingerprint_key(source), size, mtime, byte_offset, line_number, stored_count, time.time()),
             )
-            self.store.connection.commit()
+            # 2026-09-07: routed through LogStore's own
+            # _commit_or_raise_disk_full() instead of a bare
+            # `self.store.connection.commit()` -- a FOURTH site sharing
+            # the same 2026-09-07 disk-full-at-commit-time gap (see
+            # store.py's insert_many() docstring for the full HDFS_v1.zip/
+            # HDFS_v2.zip writeup). This checkpoint commit runs after
+            # EVERY chunk of a streaming ingest (ingest_worker.py's
+            # _run_streaming()/_on_checkpoint()), the same hot loop
+            # add_records() runs in -- so it is just as able to be the
+            # commit that first discovers the disk is full. Unlike the
+            # ProgrammingError/OverflowError cases below (deliberately
+            # swallowed -- a checkpoint write failing that way is a pure,
+            # safe-to-skip optimization loss per this method's own
+            # docstring), a disk-full condition here is NOT safe to treat
+            # as "skip this one checkpoint and carry on": the very same
+            # disk is about to fail this file's actual data commits too,
+            # so this must surface as DiskFullError and propagate (NOT be
+            # caught by either except clause below, since DiskFullError is
+            # neither of those types) so ingest_worker.py's dedicated
+            # disk_full handling -- not the generic error path -- is what
+            # runs.
+            self.store._commit_or_raise_disk_full()
         except sqlite3.ProgrammingError:
             logger.warning(
                 "record_resume_checkpoint: database already closed (window closed mid-import) -- "
@@ -1220,7 +1249,10 @@ class SearchService:
         checkpoint must never be offered for resume again."""
         try:
             self.store.connection.execute("DELETE FROM resume_checkpoints WHERE source = ?", (_fingerprint_key(source),))
-            self.store.connection.commit()
+            # 2026-09-07: same _commit_or_raise_disk_full() routing as
+            # record_resume_checkpoint() just above, for consistency --
+            # see that method's own new comment for the full writeup.
+            self.store._commit_or_raise_disk_full()
         except sqlite3.ProgrammingError:
             logger.warning(
                 "clear_resume_checkpoint: database already closed (window closed mid-import) -- "
@@ -1423,7 +1455,23 @@ class SearchService:
             self.store.connection.execute("PRAGMA analysis_limit=1000")
             self.store.connection.execute("ANALYZE log_records")
             analyze_done = time.perf_counter()
-            self.store.connection.commit()
+            # 2026-09-07: routed through LogStore's own
+            # _commit_or_raise_disk_full() instead of a bare
+            # `self.store.connection.commit()` -- this was a THIRD,
+            # separate site with the exact same gap fixed in store.py's
+            # insert_many()/insert() this same day (see that method's
+            # docstring for the full real-evidence writeup, HDFS_v1.zip/
+            # HDFS_v2.zip). This ANALYZE commit runs on the same
+            # long-lived connection, mid-streaming-ingest, so it is just
+            # as capable of being the commit that first discovers the
+            # disk is full -- and a bare commit() here would have raised
+            # a raw, un-converted sqlite3.OperationalError straight past
+            # ingest_worker.py's dedicated `except DiskFullError:` clause,
+            # into its generic `except Exception:` instead (the exact
+            # class of bug this whole fix closes). Reuses LogStore's own
+            # helper rather than duplicating its _is_disk_full_error()
+            # check here.
+            self.store._commit_or_raise_disk_full()
             finished = time.perf_counter()
             self._records_since_analyze = 0
             logger.info(

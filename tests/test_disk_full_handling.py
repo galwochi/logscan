@@ -46,6 +46,32 @@ from logscan_desktop_app._vendored_storage.store import (
 _WAIT_TIMEOUT_MS = 15000  # matches this project's other IngestWorker-driven tests
 
 
+class _ConnWithFailingCommit:
+    """Thin delegating wrapper around a real sqlite3.Connection that makes
+    `commit()` raise a caller-supplied exception instead.
+
+    2026-09-07: `sqlite3.Connection.commit` is a C-level method and is a
+    read-only attribute on the connection instance itself -- monkeypatch.
+    setattr(store._conn, "commit", ...) raises `AttributeError: ...
+    attribute is read-only` rather than actually patching anything. This
+    wrapper is swapped in for `store._conn` instead (a plain Python
+    attribute on LogStore, which monkeypatch.setattr handles normally);
+    every other attribute access (`.execute`, `.close`, ...) delegates
+    straight through to the real connection so the store's own code keeps
+    working exactly as before, only `commit()` is faked.
+    """
+
+    def __init__(self, real_conn, commit_exc):
+        self._real_conn = real_conn
+        self._commit_exc = commit_exc
+
+    def commit(self):
+        raise self._commit_exc
+
+    def __getattr__(self, name):
+        return getattr(self._real_conn, name)
+
+
 # =========================================================================
 # Level 1: _vendored_storage/store.py
 # =========================================================================
@@ -183,6 +209,102 @@ def test_insert_many_does_not_swallow_disk_full_error(store, monkeypatch):
 
     with pytest.raises(DiskFullError):
         store.insert_many([_FakeRecord(1)])
+
+
+# ---- _commit_or_raise_disk_full(): the 2026-09-07 gap -- COMMIT itself
+# can hit disk-full even when every individual INSERT succeeded ----
+
+
+def test_commit_or_raise_disk_full_converts_a_disk_full_commit_error(store, monkeypatch):
+    """The exact gap this fix closes: SQLite can succeed at every
+    individual INSERT (staged in the rollback journal/page cache) and
+    only fail once the transaction is actually flushed to disk at COMMIT
+    time. Simulated directly by monkeypatching the connection's own
+    commit() to raise the real disk-full wording, the same technique
+    test_insert_row_raises_disk_full_error_when_the_underlying_sqlite_
+    error_is_detected_as_disk_full above uses for the INSERT side."""
+    monkeypatch.setattr(
+        store,
+        "_conn",
+        _ConnWithFailingCommit(store._conn, sqlite3.OperationalError("database or disk is full")),
+    )
+
+    with pytest.raises(DiskFullError):
+        store._commit_or_raise_disk_full()
+
+
+def test_commit_or_raise_disk_full_does_not_convert_an_unrelated_commit_error(store, monkeypatch):
+    """Regression guard: only the disk-full wording should convert -- any
+    OTHER OperationalError at commit time (e.g. a lock conflict) must
+    propagate completely unchanged, never relabeled as DiskFullError."""
+    monkeypatch.setattr(
+        store,
+        "_conn",
+        _ConnWithFailingCommit(store._conn, sqlite3.OperationalError("database is locked")),
+    )
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        store._commit_or_raise_disk_full()
+
+
+def test_insert_many_final_commit_disk_full_is_no_longer_silently_unhandled(store, monkeypatch):
+    """2026-09-07 real bug, per Gal's own logscan.log: his real
+    HDFS_v1.zip disk-full surfaced as a raw, unhandled `OperationalError`
+    via the GENERIC "Ingest failed with an unexpected error" path
+    instead of the dedicated disk_full handling -- which let the import
+    queue advance straight to the NEXT file, HDFS_v2.zip, wasting
+    another ~49 minutes retrying against an already-full disk before ITS
+    disk-full happened to be caught by _insert_row()'s own check instead
+    and finally paused the queue the way it was supposed to the first
+    time. Root cause: insert_many()'s own final commit (the ordinary,
+    no-error-during-the-loop completion path) used to be a bare
+    `self._conn.commit()` entirely outside the try/except DiskFullError
+    block. Reproduced here exactly: every row inserts fine (no
+    DiskFullError from _insert_row at all), but the single FINAL commit
+    at the end of an otherwise-clean loop raises disk-full -- this must
+    now raise DiskFullError, not a raw sqlite3.OperationalError."""
+    monkeypatch.setattr(
+        store,
+        "_conn",
+        _ConnWithFailingCommit(store._conn, sqlite3.OperationalError("database or disk is full")),
+    )
+
+    with pytest.raises(DiskFullError):
+        store.insert_many([_FakeRecord(1), _FakeRecord(2)])
+
+
+def test_insert_single_row_commit_disk_full_is_no_longer_silently_unhandled(store, monkeypatch):
+    """Same gap as the test just above, for the single-row insert() path
+    (less-used in production, per that method's own docstring, but
+    fixed for the same consistency reason)."""
+    monkeypatch.setattr(
+        store,
+        "_conn",
+        _ConnWithFailingCommit(store._conn, sqlite3.OperationalError("database or disk is full")),
+    )
+
+    with pytest.raises(DiskFullError):
+        store.insert(_FakeRecord(1))
+
+
+def test_insert_many_partial_progress_commit_failure_never_masks_the_original_disk_full_error(store, monkeypatch):
+    """2026-09-07: if the disk is COMPLETELY full (not just full enough
+    to fail the one row that triggered DiskFullError), the "save
+    whatever we already inserted" commit inside insert_many()'s own
+    `except DiskFullError:` handler can itself raise the exact same
+    disk-full error. That must NOT replace the ORIGINAL DiskFullError
+    with a second, raw, unhandled one -- the original must always still
+    propagate, and this scenario must not crash with anything else."""
+    monkeypatch.setattr(LogStore, "_insert_row", _make_insert_row_that_fails_on_the_nth_call(3))
+
+    monkeypatch.setattr(
+        store,
+        "_conn",
+        _ConnWithFailingCommit(store._conn, sqlite3.OperationalError("database or disk is full")),
+    )
+
+    with pytest.raises(DiskFullError):
+        store.insert_many([_FakeRecord(i) for i in range(5)])
 
 
 # =========================================================================

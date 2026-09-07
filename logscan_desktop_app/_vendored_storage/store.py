@@ -150,9 +150,15 @@ class LogStore:
     def insert(self, record: Any, stored_at: Optional[float] = None) -> bool:
         """Inserts one NormalizedLogRecord-like object. Returns False (no-op, not an
         error) if a record with this id is already stored -- makes re-ingestion after
-        a restart/crash safe to just replay rather than needing its own dedup logic."""
+        a restart/crash safe to just replay rather than needing its own dedup logic.
+
+        2026-09-07: commit routed through `_commit_or_raise_disk_full()`
+        -- see that method's own docstring for why a bare `self._conn.
+        commit()` here has the same disk-full gap `insert_many()`'s final
+        commit had, even though this single-row path is used far less
+        often in practice."""
         inserted = self._insert_row(record, stored_at)
-        self._conn.commit()
+        self._commit_or_raise_disk_full()
         return inserted
 
     def _insert_row(self, record: Any, stored_at: Optional[float] = None) -> bool:
@@ -347,7 +353,7 @@ class LogStore:
                     if on_progress is not None:
                         on_progress(total)
                     if should_cancel is not None and should_cancel():
-                        self._conn.commit()
+                        self._commit_or_raise_disk_full()
                         return count
         except DiskFullError:
             # 2026-09-05: same "partial progress is kept, not rolled back"
@@ -361,12 +367,64 @@ class LogStore:
             # systemic condition distinctly from an ordinary per-file
             # error (see DiskFullError's own docstring for why that
             # distinction matters here).
-            self._conn.commit()
+            #
+            # 2026-09-07: this "save partial progress" commit is
+            # deliberately best-effort now, not the bare `self._conn.
+            # commit()` this used to be -- if the disk is GENUINELY,
+            # completely full (not just full enough to fail the row that
+            # already triggered DiskFullError above), this commit can
+            # itself raise the exact same disk-full OperationalError,
+            # which would otherwise replace the DiskFullError already in
+            # flight with a second, raw, unhandled one -- silently
+            # defeating the whole point of this except clause. Any
+            # failure here is logged and swallowed; the original
+            # DiskFullError below always still propagates either way.
+            try:
+                self._conn.commit()
+            except sqlite3.Error as commit_exc:
+                logger.warning(
+                    "insert_many: could not commit partial progress before disk-full "
+                    "propagates (disk may be completely full): %s",
+                    commit_exc,
+                )
             raise
-        self._conn.commit()
+        self._commit_or_raise_disk_full()
         if on_progress is not None and total and total % progress_every != 0:
             on_progress(total)  # final call always reflects the true total, not just the last checkpoint
         return count
+
+    def _commit_or_raise_disk_full(self) -> None:
+        """Commits the current transaction, converting a disk-full
+        `sqlite3.OperationalError` into `DiskFullError` the same way
+        `_insert_row()` already does for the INSERT statements themselves.
+
+        2026-09-07 (real bug per Gal's own logscan.log): `insert_many()`'s
+        own final commit -- the ordinary, no-error-during-the-loop
+        completion path -- used to be a bare `self._conn.commit()` with no
+        error handling at all, entirely OUTSIDE the `try`/`except
+        DiskFullError` block that only ever wrapped the per-row insert
+        loop. SQLite can succeed at every individual `INSERT` (staged in
+        the rollback journal / page cache) and only fail once it actually
+        has to flush those pages to disk at COMMIT time -- exactly the gap
+        this let through. Confirmed directly from Gal's log: his real
+        `HDFS_v1.zip` disk-full surfaced as `Ingest failed with an
+        unexpected error ... OperationalError: database or disk is full`
+        (the GENERIC, unhandled-exception path) instead of the dedicated
+        disk_full handling -- which let the import queue advance straight
+        to the NEXT file, `HDFS_v2.zip`, wasting another ~49 minutes
+        retrying against an already-full disk before ITS disk-full
+        happened to be caught by `_insert_row()`'s own check instead and
+        finally paused the queue like it was supposed to the first time.
+
+        Shared by every commit site in `insert_many()` (the `should_cancel`
+        early return, and the normal end-of-loop completion) so this gap
+        can't reopen at a second call site the same way it did here."""
+        try:
+            self._conn.commit()
+        except sqlite3.OperationalError as exc:
+            if _is_disk_full_error(exc):
+                raise DiskFullError(str(exc)) from exc
+            raise
 
     def retag_source_as_reference_file(self, source: str) -> int:
         """US-40 (2026-08-19, seventh disclosed deviation -- see this
