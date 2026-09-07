@@ -154,8 +154,8 @@ _CHECKPOINT_RETRY_ATTEMPTS = 10
 _CHECKPOINT_RETRY_DELAY_SECONDS = 0.5
 
 
-def checkpoint_wal_truncate_with_retry(conn: sqlite3.Connection, log_prefix: str) -> None:
-    """Attempts `PRAGMA wal_checkpoint(TRUNCATE)`, retrying briefly if it
+def checkpoint_wal_truncate_with_retry(conn: sqlite3.Connection, log_prefix: str, mode: str = "TRUNCATE") -> None:
+    """Attempts `PRAGMA wal_checkpoint(<mode>)`, retrying briefly if it
     comes back busy=1 (see the v4.9.35 comment above this module's retry
     constants for the real evidence that motivated this). Always
     non-fatal: an exception or a checkpoint that's still busy after every
@@ -167,10 +167,42 @@ def checkpoint_wal_truncate_with_retry(conn: sqlite3.Connection, log_prefix: str
     `log_prefix` is folded into the log line so it's still obvious from
     logscan.log alone which caller triggered this (e.g. "connect: startup"
     vs. "add_records: post-insert"), matching the message shape both
-    call sites already logged before this was factored out."""
+    call sites already logged before this was factored out.
+
+    `mode` (2026-09-08, v4.9.152, Gal: "go ahead" after real evidence --
+    see `_checkpoint_if_wal_already_bloated()`'s own updated comment for
+    the full incident): defaults to "TRUNCATE" (the original, unchanged
+    behavior for `search_service.py`'s post-large-insert call site, which
+    deliberately wants to reclaim on-disk WAL space after a big write).
+    `_checkpoint_if_wal_already_bloated()` now passes "PASSIVE" instead.
+    The difference that matters here: TRUNCATE (and RESTART) can BLOCK
+    for as long as it takes every other connection to release its WAL
+    read snapshot before it's willing to reset the file -- confirmed
+    directly in Gal's own logscan.log as a single `PRAGMA
+    wal_checkpoint(TRUNCATE)` call sitting for 136.5 real seconds (and,
+    in a worse case the same session, contributing to a `sqlite3.
+    OperationalError: database is locked` elsewhere once contention got
+    severe enough to exceed even this app's generous 300s busy-timeout
+    ceiling). PASSIVE never blocks -- it checkpoints whatever frames it
+    can right now without forcing any reader out, and returns
+    immediately either way (busy=1 just means "not everything was
+    checkpointed this attempt", not "still waiting"), so the worst case
+    for the startup/new-ingest path is now this function's own existing
+    retry budget (10 attempts * 0.5s = 5s) instead of an unbounded
+    SQLite-internal wait. The tradeoff: PASSIVE never truncates the
+    on-disk `-wal` file size the way TRUNCATE does, so a `-wal` file that
+    grew large can stay large on disk via this path alone -- every
+    checkpoint actually observed in Gal's logs this whole investigation
+    reported 0 real pages to checkpoint anyway (SQLite's own automatic
+    checkpointing had already done the real work), so this trades away a
+    file-size cosmetic this path was mostly failing to achieve anyway
+    (see the same comment above) in exchange for eliminating a real,
+    evidenced multi-minute stall. `search_service.py`'s own post-insert
+    TRUNCATE checkpoint is unchanged and still attempts to reclaim disk
+    space after large inserts."""
     for attempt in range(1, _CHECKPOINT_RETRY_ATTEMPTS + 1):
         try:
-            busy, log_pages, checkpointed_pages = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy, log_pages, checkpointed_pages = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
         except Exception:
             logger.warning("%s: WAL checkpoint failed (non-fatal)", log_prefix, exc_info=True)
             return
@@ -416,7 +448,18 @@ def _checkpoint_if_wal_already_bloated(conn: sqlite3.Connection, db_path: str) -
     this module's _CHECKPOINT_RETRY_ATTEMPTS comment for the real evidence
     (Gal's logscan.log) that motivated it. `wal_size` is still logged here
     (in the log line the retry helper doesn't have access to) so the real
-    "how bloated was it" number stays visible the way it already was."""
+    "how bloated was it" number stays visible the way it already was.
+
+    v4.9.152 (2026-09-08): now passes mode="PASSIVE" -- see
+    checkpoint_wal_truncate_with_retry()'s own updated comment for the
+    full real-evidence writeup (a 136.5s single-call stall, and a
+    `sqlite3.OperationalError: database is locked` elsewhere in the same
+    session once contention got severe enough). This call site is the
+    one that runs on every new connect() with a bloated WAL on disk --
+    at app startup, and at the start of every new file's ingest -- so a
+    multi-minute block here was landing directly in the middle of normal
+    use, not some rare edge case. Gal confirmed via real evidence and
+    said to go ahead."""
     wal_path = f"{db_path}-wal"
     try:
         wal_size = os.path.getsize(wal_path)
@@ -425,7 +468,7 @@ def _checkpoint_if_wal_already_bloated(conn: sqlite3.Connection, db_path: str) -
     if wal_size < _STARTUP_WAL_CHECKPOINT_THRESHOLD_BYTES:
         return
     logger.info("connect: startup WAL checkpoint starting (WAL was %.1fMB)", wal_size / 1_000_000)
-    checkpoint_wal_truncate_with_retry(conn, "connect: startup")
+    checkpoint_wal_truncate_with_retry(conn, "connect: startup", mode="PASSIVE")
 
 
 def connect(db_path: str, check_wal_bloat: bool = True) -> sqlite3.Connection:

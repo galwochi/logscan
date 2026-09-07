@@ -23,6 +23,33 @@ WAL mode has no meaning for an in-memory database, so a WAL-checkpoint
 test against one would prove nothing (same lesson as every other WAL/
 storage test in this suite).
 
+v4.9.152 (2026-09-08): `_checkpoint_if_wal_already_bloated()` switched from
+`PRAGMA wal_checkpoint(TRUNCATE)` to `PRAGMA wal_checkpoint(PASSIVE)` --
+real evidence (Gal's logscan.log) showed a single TRUNCATE call at this
+exact call site blocking for 136.5 real seconds, and, in the same session,
+contributing to a `sqlite3.OperationalError: database is locked` once
+contention got severe enough to exceed even this app's 300s busy-timeout
+ceiling. PASSIVE never blocks -- but it also never truncates (shrinks) the
+on-disk `-wal` file the way TRUNCATE does, confirmed directly with a real
+verification script before touching these tests: against a real,
+file-backed WAL, PASSIVE checkpointed every page (`checkpointed=717/717`)
+yet left the file's on-disk size completely unchanged, and -- confirmed
+again while fixing these very tests -- calling PASSIVE a second time
+afterward reports the exact same `(busy=0, log_pages=717,
+checkpointed=717)` rather than resetting to 0/0 (a `PRAGMA
+wal_checkpoint` result's `log_pages` is the WAL's current total frame
+count, which PASSIVE never resets; only a subsequent TRUNCATE -- which
+physically empties the file -- reports `0/0` afterward). That means the
+three tests below that used to assert "the WAL file shrinks" no longer
+can -- they've been rewritten to instead assert checkpoint
+*effectiveness* (a follow-up `PRAGMA wal_checkpoint(PASSIVE)` reporting
+`checkpointed == log_pages`, proving every frame the function under test
+saw is already backed up, with nothing left pending) while explicitly
+documenting the new, correct expectation that the on-disk file size is
+now UNCHANGED via this call site. `search_service.py`'s own
+post-large-insert checkpoint is unrelated and unchanged -- it still uses
+TRUNCATE and still reclaims on-disk WAL space after big writes.
+
 Run with: python -m pytest tests/test_startup_wal_checkpoint.py -v
 """
 
@@ -57,7 +84,12 @@ def _grow_wal_without_checkpointing(conn, n_rows: int = 2000) -> None:
     conn.commit()
 
 
-def test_startup_checkpoint_shrinks_an_already_bloated_wal(tmp_path, monkeypatch):
+def test_startup_checkpoint_flushes_an_already_bloated_wal(tmp_path, monkeypatch):
+    # v4.9.152: PASSIVE never shrinks the on-disk WAL file (see module
+    # docstring), so this no longer asserts file-size shrinkage. Instead it
+    # proves the checkpoint was *effective* -- a follow-up PASSIVE checkpoint
+    # reports nothing left to do -- while explicitly documenting that the
+    # file size itself is unchanged via this call site.
     monkeypatch.setattr(schema, "_STARTUP_WAL_CHECKPOINT_THRESHOLD_BYTES", 1000)
     db_path = str(tmp_path / "bloated.db")
     conn = schema.connect(db_path)
@@ -72,10 +104,28 @@ def test_startup_checkpoint_shrinks_an_already_bloated_wal(tmp_path, monkeypatch
 
     schema._checkpoint_if_wal_already_bloated(conn, db_path)
 
+    # A `PRAGMA wal_checkpoint(...)` result is (busy, log_pages, checkpointed),
+    # where `log_pages` is the WAL's current total frame count and
+    # `checkpointed` is how many of those are already backed up into the main
+    # db file -- confirmed empirically: calling PASSIVE again after a fully
+    # successful PASSIVE checkpoint reports the SAME (busy=0, log_pages=N,
+    # checkpointed=N) every time (log_pages does not reset to 0 the way it
+    # would after a successful TRUNCATE), so "fully flushed" means
+    # checkpointed == log_pages, not that the numbers go to zero.
+    busy, log_pages, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    assert busy == 0 and checkpointed == log_pages and log_pages > 0, (
+        "a follow-up PASSIVE checkpoint should confirm every WAL frame is already "
+        "backed up (checkpointed == log_pages), proving "
+        "_checkpoint_if_wal_already_bloated already flushed every frame -- got "
+        f"busy={busy} log_pages={log_pages} checkpointed={checkpointed}"
+    )
+
     wal_size_after = os.path.getsize(wal_path)
-    assert wal_size_after < wal_size_before, (
-        "a WAL file already over the threshold should shrink once "
-        "_checkpoint_if_wal_already_bloated runs against it"
+    assert wal_size_after == wal_size_before, (
+        "PASSIVE mode (v4.9.152) never truncates the on-disk WAL file, unlike the "
+        "old TRUNCATE behavior this test used to assert -- the file staying the same "
+        "size is the new, correct, documented tradeoff (see module docstring), "
+        f"got before={wal_size_before} after={wal_size_after}"
     )
 
 
@@ -103,7 +153,12 @@ def test_startup_checkpoint_leaves_a_small_wal_alone(tmp_path):
 def test_connect_runs_the_startup_checkpoint_automatically(tmp_path, monkeypatch):
     """End-to-end through the real public entry point (not just the private
     helper) -- this is the exact code path MainWindow hits on every launch,
-    via SearchService/StoreWorker opening their own connections."""
+    via SearchService/StoreWorker opening their own connections.
+
+    v4.9.152: PASSIVE never shrinks the on-disk WAL file (see module
+    docstring), so this checks effectiveness via a follow-up PASSIVE
+    checkpoint reporting nothing left to do, rather than file-size
+    shrinkage."""
     monkeypatch.setattr(schema, "_STARTUP_WAL_CHECKPOINT_THRESHOLD_BYTES", 1000)
     db_path = str(tmp_path / "bloated2.db")
     conn1 = schema.connect(db_path)
@@ -113,12 +168,23 @@ def test_connect_runs_the_startup_checkpoint_automatically(tmp_path, monkeypatch
     wal_size_before = os.path.getsize(wal_path)
     assert wal_size_before >= 1000
 
-    schema.connect(db_path)  # simulates the next app launch opening a fresh connection
+    conn2 = schema.connect(db_path)  # simulates the next app launch opening a fresh connection
+
+    # See test_startup_checkpoint_flushes_an_already_bloated_wal's comment above
+    # for why "fully flushed" means checkpointed == log_pages, not that the
+    # numbers go to zero (PASSIVE never resets the WAL's reported frame count).
+    busy, log_pages, checkpointed = conn2.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    assert busy == 0 and checkpointed == log_pages and log_pages > 0, (
+        "a follow-up PASSIVE checkpoint should confirm every WAL frame is already "
+        "backed up (checkpointed == log_pages), proving connect()'s own startup "
+        f"checkpoint already flushed every frame -- got busy={busy} "
+        f"log_pages={log_pages} checkpointed={checkpointed}"
+    )
 
     wal_size_after = os.path.getsize(wal_path)
-    assert wal_size_after < wal_size_before, (
-        "connect() itself should trigger the startup checkpoint on an "
-        "already-bloated WAL, not just the private helper in isolation"
+    assert wal_size_after == wal_size_before, (
+        "PASSIVE mode (v4.9.152) never truncates the on-disk WAL file via this call "
+        f"site -- got before={wal_size_before} after={wal_size_after}"
     )
 
 
@@ -159,7 +225,12 @@ def test_connect_default_still_runs_the_startup_checkpoint_unchanged(tmp_path, m
     every existing caller that doesn't pass it -- same exact assertion
     test_connect_runs_the_startup_checkpoint_automatically above already
     makes, repeated here so the two "with the new param" tests sit next to
-    each other and are obviously a true/false pair."""
+    each other and are obviously a true/false pair.
+
+    v4.9.152: PASSIVE never shrinks the on-disk WAL file (see module
+    docstring), so this checks effectiveness via a follow-up PASSIVE
+    checkpoint reporting nothing left to do, rather than file-size
+    shrinkage."""
     monkeypatch.setattr(schema, "_STARTUP_WAL_CHECKPOINT_THRESHOLD_BYTES", 1000)
     db_path = str(tmp_path / "bloated_default.db")
     conn1 = schema.connect(db_path)
@@ -169,12 +240,25 @@ def test_connect_default_still_runs_the_startup_checkpoint_unchanged(tmp_path, m
     wal_size_before = os.path.getsize(wal_path)
     assert wal_size_before >= 1000
 
-    schema.connect(db_path)  # no check_wal_bloat passed -- must default to True
+    conn2 = schema.connect(db_path)  # no check_wal_bloat passed -- must default to True
+
+    # See test_startup_checkpoint_flushes_an_already_bloated_wal's comment above
+    # for why "fully flushed" means checkpointed == log_pages, not that the
+    # numbers go to zero (PASSIVE never resets the WAL's reported frame count).
+    busy, log_pages, checkpointed = conn2.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    assert busy == 0 and checkpointed == log_pages and log_pages > 0, (
+        "a follow-up PASSIVE checkpoint should confirm every WAL frame is already "
+        "backed up (checkpointed == log_pages), proving connect()'s default (True) "
+        f"startup checkpoint already flushed every frame -- got busy={busy} "
+        f"log_pages={log_pages} checkpointed={checkpointed}"
+    )
 
     wal_size_after = os.path.getsize(wal_path)
-    assert wal_size_after < wal_size_before, (
+    assert wal_size_after == wal_size_before, (
         "connect() with no check_wal_bloat argument must still default to True "
-        "(unchanged pre-existing behavior)"
+        "(unchanged pre-existing behavior) -- but PASSIVE mode (v4.9.152) never "
+        f"truncates the on-disk WAL file via this call site, got before={wal_size_before} "
+        f"after={wal_size_after}"
     )
 
 

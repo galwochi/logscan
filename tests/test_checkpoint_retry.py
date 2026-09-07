@@ -26,6 +26,20 @@ monkeypatched to a no-op so the give-up path (which sleeps 9 times at
 are still asserted on, so a regression that changes the delay or attempt
 count would still be caught.
 
+v4.9.152 (2026-09-08): the helper gained a `mode` parameter (defaults to
+"TRUNCATE", unchanged) so `schema._checkpoint_if_wal_already_bloated()`
+could switch to "PASSIVE" -- real evidence (Gal's logscan.log) showed a
+single `PRAGMA wal_checkpoint(TRUNCATE)` call at that call site blocking
+for 136.5 real seconds, and, in the same session, contributing to a
+`sqlite3.OperationalError: database is locked` once contention got
+severe enough to exceed even this app's 300s busy-timeout ceiling.
+PASSIVE never blocks. `_ScriptedConnection` now records the exact SQL
+each call received so these two new tests can confirm which mode
+actually gets sent, on top of the four pre-existing tests below (which
+never pass `mode`, so they keep covering the default/TRUNCATE path
+`search_service.py`'s post-insert call site still uses, completely
+unchanged).
+
 Run with: python -m pytest tests/test_checkpoint_retry.py -v
 """
 
@@ -46,10 +60,12 @@ class _ScriptedConnection:
     def __init__(self, results):
         self._results = list(results)
         self.calls = 0
+        self.sql_calls = []
 
     def execute(self, sql, *args, **kwargs):
         assert "wal_checkpoint" in sql.lower(), f"unexpected statement: {sql}"
         self.calls += 1
+        self.sql_calls.append(sql)
         row = self._results[self.calls - 1]
 
         class _Cursor:
@@ -107,6 +123,24 @@ def test_gives_up_after_all_attempts_still_busy(_no_real_sleeping, caplog):
     assert any("still busy after" in message for message in caplog.messages), (
         f"expected a give-up warning to be logged, got: {caplog.messages}"
     )
+
+
+def test_default_mode_still_sends_truncate(_no_real_sleeping):
+    # search_service.py's post-large-insert call site never passes `mode`,
+    # so the default must keep sending exactly what it always has --
+    # TRUNCATE -- unchanged by the v4.9.152 addition of the parameter.
+    conn = _ScriptedConnection([(0, 100, 100)])
+    checkpoint_wal_truncate_with_retry(conn, "test: default-mode")
+    assert conn.sql_calls == ["PRAGMA wal_checkpoint(TRUNCATE)"]
+
+
+def test_passive_mode_sends_passive_not_truncate(_no_real_sleeping):
+    # schema._checkpoint_if_wal_already_bloated() (the startup/new-ingest
+    # call site) now passes mode="PASSIVE" -- confirm the actual PRAGMA
+    # text sent reflects that, and never falls back to TRUNCATE.
+    conn = _ScriptedConnection([(0, 100, 100)])
+    checkpoint_wal_truncate_with_retry(conn, "test: passive-mode", mode="PASSIVE")
+    assert conn.sql_calls == ["PRAGMA wal_checkpoint(PASSIVE)"]
 
 
 def test_exception_on_first_attempt_is_swallowed_with_no_retry(_no_real_sleeping, caplog):
