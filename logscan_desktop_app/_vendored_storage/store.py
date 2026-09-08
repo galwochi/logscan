@@ -342,9 +342,36 @@ class LogStore:
         disk work on cancel would be worse than a partially-stored file,
         and `INSERT OR IGNORE`'s existing id-based dedup means re-adding
         the same file later safely picks up only the records that didn't
-        make it in yet, not a fresh duplicate copy of everything."""
+        make it in yet, not a fresh duplicate copy of everything.
+
+        v4.9.155 (2026-09-08, real evidence -- Gal's own logscan.log, AC
+        "yes there was a short freeze"): `search_service.add_records()`'s
+        own timing line has, on Gal's real machine, shown numbers this
+        function's simple row-insert-loop-plus-one-commit shape can't
+        explain on its own -- most strikingly `stored 259/259 records in
+        131.820s` (real evidence, same session that also produced a
+        130.404s `connect()` `open=` stall -- see schema.py's own
+        v4.9.150 comment -- at the exact same second, while a large
+        concurrent `a.zip` import was mid-flight and had just been
+        cancelled). 259 rows cannot plausibly take 131.8s in either the
+        pure-Python insert loop or the SQLite commit alone under normal
+        conditions -- but which of the two it actually is changes what
+        the next fix would even target (per-row overhead vs. a
+        commit-time OS/lock-level stall, the same class of Windows
+        mandatory-file-locking contention already confirmed at the
+        connect()/open() call site). Rather than guess, this adds the
+        same "stay silent below 1.0s, log a segment breakdown above it"
+        diagnostic already proven out by schema.connect()'s own v4.9.150
+        instrumentation: the row-insert loop and the final commit are
+        now timed separately, so the *next* time this happens, the log
+        line itself says which one was slow instead of needing a fresh
+        multi-log investigation to guess. Purely additive -- no behavior
+        change, only a new log line that stays silent in the overwhelming
+        majority of calls (anything under 1.0s total, i.e. virtually
+        every real call in this project's own evidence so far)."""
         count = 0
         total = 0
+        _insert_many_started = time.perf_counter()
         try:
             for total, r in enumerate(records, start=1):
                 if self._insert_row(r):
@@ -388,7 +415,16 @@ class LogStore:
                     commit_exc,
                 )
             raise
+        _row_insert_loop_elapsed = time.perf_counter() - _insert_many_started
+        _commit_started = time.perf_counter()
         self._commit_or_raise_disk_full()
+        _commit_elapsed = time.perf_counter() - _commit_started
+        _total_elapsed = time.perf_counter() - _insert_many_started
+        if _total_elapsed > 1.0:
+            logger.warning(
+                "insert_many: took %.3fs total -- breakdown: row_inserts=%.3fs commit=%.3fs (rows=%d)",
+                _total_elapsed, _row_insert_loop_elapsed, _commit_elapsed, total,
+            )
         if on_progress is not None and total and total % progress_every != 0:
             on_progress(total)  # final call always reflects the true total, not just the last checkpoint
         return count
