@@ -3211,6 +3211,57 @@ LOG_FORMATS.extend([
         r"(?P<message>.*)$")),
 ])
 
+# US-104 (2026-09-08). Gal uploaded `Network_Flow_Data_logs.csv` (2
+# byte-identical copies) among a batch that also included
+# `network_data_one_month.csv` and a `Network_Security_Appliances_Logs.csv`
+# (note the capital "Logs" and spaced headers -- a DIFFERENT, unrelated
+# file from US-98's own `Network_Security_Appliances_logs.csv`), asking to
+# open a US for `Network_Flow_Data_logs.csv` support specifically.
+# Confirmed directly (every real line of all 3 files run against this
+# codebase's full current `LOG_FORMATS` table before writing anything,
+# same discipline as every other CSV-format US in this project): all 3
+# were 100% unrecognized (0/51, 0/201, 0/101 lines matched respectively,
+# including each header row) -- three separate genuine gaps, not one. This
+# US closes the one Gal explicitly asked for; the other two are noted in
+# this US's own notes doc as separate, evidence-based follow-ups (not
+# guessed at or half-implemented here) since they weren't the file named
+# in the request and each has its own distinct shape/severity story.
+#
+# `Network_Flow_Data_logs.csv` shape, confirmed against the complete file
+# (50 real data lines, 0 exceptions): `Timestamp,SourceIP,DestinationIP,
+# SourcePort,DestinationPort,Protocol,BytesSent,BytesReceived`, e.g.
+# `2023-11-11 23:53:20,192.168.1.244,203.0.113.1,30667,1977,TCP,131,459`.
+# `Protocol` is a real, evidenced closed set in this sample (TCP/UDP/ICMP)
+# but left generic (`[A-Za-z]+`), same "don't hardcode beyond real
+# evidence" precedent as `network_connection_csv_row`'s (US-95) own
+# `protocol` field -- a real flow export could legitimately log other
+# protocols (GRE/ESP/etc.) this sample never happened to capture.
+# `BytesSent`/`BytesReceived` are traffic-volume counters, not an error/
+# warning indicator -- no real severity signal exists anywhere in this
+# data, so severity stays honestly UNKNOWN, same precedent as
+# `network_connection_csv_row` (US-95) and `edgar_csv_row` (US-101) above.
+#
+# This format's own 8-comma-field shape (2 trailing all-digit fields after
+# `protocol`) cannot collide with `network_connection_csv_row`'s 7-field
+# shape (1 trailing free-text `log_type` field, `[^,]+` -- which cannot
+# itself contain a comma, so it can never absorb 2 trailing numeric
+# fields) -- confirmed by construction (different, non-overlapping field
+# counts) and re-confirmed by the same full cross-format collision sweep
+# described below. Registered LAST (appended after every other CSV format
+# in this file, same convention as `dns_query_csv_row`/`server_log_csv_row`
+# above).
+LOG_FORMATS.extend([
+    ("network_flow_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<source_ip>[\d.]+),"
+        r"(?P<dest_ip>[\d.]+),"
+        r"(?P<source_port>\d+),"
+        r"(?P<dest_port>\d+),"
+        r"(?P<protocol>[A-Za-z]+),"
+        r"(?P<bytes_sent>\d+),"
+        r"(?P<bytes_received>\d+)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""

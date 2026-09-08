@@ -1466,6 +1466,18 @@ class Normalizer:
             if server:
                 raw_message = f"[{server}] {header.get('message')}"
 
+        if record.format == "network_flow_csv_row":
+            # network_flow_csv_row (parsers.py, US-104): no free-text
+            # message field at all -- this is a fully structured flow-
+            # metadata row (IPs/ports/protocol/byte counters). Same "build
+            # a clean, readable recombination" precedent as
+            # network_connection_csv_row/proxy_server_csv_row above.
+            raw_message = (
+                f"{header.get('protocol')} {header.get('source_ip')}:{header.get('source_port')} "
+                f"-> {header.get('dest_ip')}:{header.get('dest_port')} "
+                f"({header.get('bytes_sent')}B sent / {header.get('bytes_received')}B received)"
+            )
+
         if record.format == "proxifier_status_line" and header.get("message") is None:
             # proxifier_status_line (parsers.py, US-87): the
             # "(Automatic DNS mode detection) ..." branch has no

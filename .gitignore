@@ -26,3 +26,8 @@ tmp_build_*/
 .DS_Store
 Thumbs.db
 _to_delete/
+
+# Zips/files Claude delivers via the chat/artifact panel and Gal saves
+# locally for reference -- never part of the tracked source (the actual
+# changed files are written directly into the repo instead, see US-104).
+Claude outputs/
