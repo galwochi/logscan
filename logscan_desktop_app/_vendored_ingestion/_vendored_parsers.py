@@ -3110,6 +3110,107 @@ LOG_FORMATS.extend([
         r"(?P<operation>READ|WRITE|DELETE)$")),
 ])
 
+# US-103 (2026-09-08). Gal uploaded 3 files (`DNS_Logs_logs.csv`,
+# `Server_Logs_logs.csv`, `router_log_log.csv`) plus a fresh logscan.log
+# and a Log Explorer screenshot showing rows landing at UNKNOWN/N-A
+# severity with raw CSV text as the message, asking: "Please open US to
+# add support in dns_Logs_logs log format and the other attached log
+# files". Confirmed directly (ingest_file() against all 3 real files
+# before writing anything, same discipline as every other CSV-format US
+# in this file): `router_log_log.csv` ALREADY matches
+# `network_connection_csv_row` (US-95) exactly -- 104/105 lines
+# recognized, only its header stays unrecognized as expected (its
+# `Timestamp,Source IP,Destination IP,Source Port,Destination Port,
+# Protocol,Log Type` header is byte-identical to the shape US-95/US-102
+# already generalized over, this time with `Log Type` = "Router Log") --
+# no code change needed for that file, same "already fixed, just needed
+# a build with the fix" outcome as US-102's own `cloud_service_log.csv`
+# finding. `DNS_Logs_logs.csv` and `Server_Logs_logs.csv` are the two
+# genuine new gaps: both 100% unrecognized (51/51 lines each, including
+# the header) before this fix.
+#
+# `DNS_Logs_logs.csv` shape, confirmed against the complete file (50 real
+# data lines, 0 exceptions -- no malformed rows, no comma-containing
+# domain names, every ResponseIP field genuinely dotted-quad-shaped):
+# `Timestamp,DomainName,QueryType,ResponseIP`, e.g. `2023-11-10 11:32:16,
+# example12.com,MX,203.0.113.207`. `QueryType` is a real, closed set in
+# this sample -- exactly A/AAAA/CNAME/MX (the 4 most common real DNS
+# resource-record types), 0 other values -- left generic (`[^,]+`)
+# rather than hardcoded to just those 4, since a real DNS query log can
+# legitimately include other standard record types this sample simply
+# never happened to log (NS/TXT/SOA/PTR/SRV/CAA/etc.), and a cross-format
+# collision sweep (this format's own new test file run together with
+# EVERY other CSV format's test file in this project -- see this
+# format's own tests/test_dns_query_csv_format.py) found no collision
+# risk from leaving it open, unlike `os_event_csv_row`'s/
+# `cloud_based_services_csv_row`'s own `event`/`operation` fields, which
+# DID need tightening after a real collision was found. No real severity
+# signal exists anywhere in this data -- DomainName/QueryType/ResponseIP
+# are DNS resolution metadata, not an error/warning indicator -- same
+# "stays honestly UNKNOWN" precedent as `network_connection_csv_row`/
+# `cloud_based_services_csv_row` above.
+#
+# `Server_Logs_logs.csv` shape, confirmed against the complete file (50
+# real data lines, 0 exceptions): `Timestamp,Server,LogMessage`, e.g.
+# `2023-11-25 03:12:26,Server2,Log message 0`. `Server` is a real, small,
+# closed set in this sample (`Server1`-`Server5`) -- and, unlike
+# `dns_query_csv_row`'s `query_type` above, `server` COULD NOT be left
+# generic: this format only has 2 fields after the timestamp (server,
+# then a fully free-text message captured as `.*`), and a real collision
+# sweep (this format's own new test file run together with EVERY other
+# CSV format's test file in this project) caught that exact shape
+# swallowing OTHER, unrelated formats' own deliberately-malformed
+# negative-test lines -- `authentication_log_csv_row`'s (US-85) own
+# `...,User1,Fingerprint,Success` line (meant to stay unrecognized: an
+# auth_method/status combination outside ITS closed enum) and
+# `syslog_csv_row`'s (US-99) own `...,10.0.0.1,Local0,Weird,some message`
+# line (meant to stay unrecognized: an invalid severity word) -- because
+# a fully open `server` field plus a fully open trailing `.*` message
+# genuinely can't be distinguished from ANY other 3-plus-field timestamped
+# CSV line; the excess commas just get absorbed into the greedy message
+# capture. Unlike `os_event_csv_row`'s `event`/`cloud_based_services_csv_
+# row`'s `operation` (both closed to specific WORD values with a
+# meaningful vocabulary), this format's real evidence gives a closed set
+# of literal Server1-Server5 VALUES with a shared `Server` prefix, so
+# `server` is tightened to `Server\d+` -- the same "tighten to the real,
+# evidenced closed set once a genuine collision is found" precedent, just
+# expressed as a prefix pattern instead of an explicit word-alternation
+# since these are systematic names, not independent vocabulary words. A
+# real production export using a different hostname convention (e.g.
+# `web-prod-07`) would need its own future evidence-based extension, not
+# a guess now -- confirmed this tightening alone resolves both real
+# collisions above with 0 new ones introduced (full sweep re-run clean).
+# `LogMessage` is this format's one genuine free-text field -- captured
+# last (`.*`) as `message`, so the default `raw_message =
+# header.get("message")` fallback already picks it up correctly with no
+# override needed for the text itself (only the `[Server] ` prefix below
+# is added, same "keep real captured information visible" precedent as
+# `os_event_csv_row`/`syslog_csv_row` above). This sample's own
+# `LogMessage` values are all synthetic placeholder text (`Log message
+# N`, 50 distinct values, 1 per row, no error/warning/info keyword
+# anywhere) -- genuinely no severity signal exists in THIS data, so
+# severity stays honestly UNKNOWN here too; a real production export
+# using this same shape with actual message text containing real
+# severity words would be a separate, future evidence-based fix, not
+# something to guess at now.
+#
+# Registered LAST (appended after every other CSV format in this file,
+# same convention as `cloud_based_services_csv_row` above) -- confirmed
+# directly: both new formats' own test files run together with EVERY
+# other CSV format's test file in this project, 0 cross-contamination in
+# either direction after the `server` tightening above.
+LOG_FORMATS.extend([
+    ("dns_query_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<domain>[^,]+),"
+        r"(?P<query_type>[^,]+),"
+        r"(?P<response_ip>[\d.]+)$")),
+    ("server_log_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<server>Server\d+),"
+        r"(?P<message>.*)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""

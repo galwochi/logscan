@@ -1447,6 +1447,25 @@ class Normalizer:
             # row/proxy_server_csv_row above.
             raw_message = f"{header.get('user')} {header.get('operation')} on {header.get('service_name')}"
 
+        if record.format == "dns_query_csv_row":
+            # dns_query_csv_row (parsers.py, US-103): no free-text message
+            # field at all -- this is a fully structured DNS-resolution row
+            # (domain/query type/response IP). Same "build a clean,
+            # readable recombination" precedent as network_connection_csv_
+            # row/cloud_based_services_csv_row above.
+            raw_message = f"{header.get('query_type')} query for {header.get('domain')} -> {header.get('response_ip')}"
+
+        if record.format == "server_log_csv_row":
+            # server_log_csv_row (parsers.py, US-103): the default
+            # `raw_message = header.get("message")` already picks up the
+            # real free-text LogMessage text correctly -- this block only
+            # keeps the server hostname visible/searchable too, same
+            # "don't lose real captured information" precedent as
+            # os_event_csv_row/syslog_csv_row above.
+            server = header.get("server")
+            if server:
+                raw_message = f"[{server}] {header.get('message')}"
+
         if record.format == "proxifier_status_line" and header.get("message") is None:
             # proxifier_status_line (parsers.py, US-87): the
             # "(Automatic DNS mode detection) ..." branch has no
