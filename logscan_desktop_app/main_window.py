@@ -215,9 +215,14 @@ class MainWindow(QMainWindow):
         topbar_layout.setContentsMargins(16, 8, 16, 8)
         topbar_layout.setSpacing(10)
 
-        search_hint = QLabel("US-08 query syntax -- try it in Log Explorer")
-        search_hint.setObjectName("topbar-hint")
-        topbar_layout.addWidget(search_hint)
+        # 2026-09-09: the "US-08 query syntax -- try it in Log Explorer" hint
+        # that used to sit here was a leftover feature-announcement banner
+        # from when the query language first shipped (US-08, 2026-08-xx) --
+        # hardcoded, no dismiss mechanism, so it never went away. Gal
+        # flagged it via screenshot as "old text at the top of each page"
+        # (it's in the persistent topbar, so it showed above every view, not
+        # just Log Explorer). Removed outright, same pattern as US-91's
+        # removal of the generic per-page subtitle sentences.
         topbar_layout.addStretch(1)
 
         # AC per Gal 2026-08-12: "add ui logs folder in order to debug such
