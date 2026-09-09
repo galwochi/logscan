@@ -181,7 +181,17 @@ def test_filewatcher_running_byte_offset_matches_real_tell_for_ordinary_newline_
     tell()-based value for the common, unaffected case."""
     path = tmp_path / "ordinary.log"
     text = "line one\nline two\nline three\n"
-    path.write_text(text, encoding="utf-8")
+    # 2026-09-09: pin newline="\n" explicitly. Without it, Python's default
+    # text-mode write applies platform-specific newline translation -- on
+    # Windows, every "\n" becomes "\r\n" on disk, silently inflating the
+    # real byte count by 1 per line. FileWatcher (see watcher.py's _open(),
+    # which itself uses newline="" to read the file's bytes untranslated)
+    # then correctly reports the CRLF-inflated offsets, but this test's
+    # hardcoded expected values ([9, 18, 29]) were computed from the
+    # pre-translation string length, so they only matched on Linux/macOS.
+    # Confirmed as the root cause of a real Windows-only failure Gal hit:
+    # got [10, 20, 32] (exactly +1 byte per line) instead of [9, 18, 29].
+    path.write_text(text, encoding="utf-8", newline="\n")
 
     events = []
     watcher = FileWatcher(on_line=lambda e: events.append(e))
