@@ -1478,6 +1478,34 @@ class Normalizer:
                 f"({header.get('bytes_sent')}B sent / {header.get('bytes_received')}B received)"
             )
 
+        if record.format == "network_appliance_event_csv_row":
+            # network_appliance_event_csv_row (parsers.py, US-105): no
+            # free-text message field with the event context already
+            # combined -- `description` is a separate captured field, so
+            # build a clean recombination that keeps the event type and
+            # both IPs visible/searchable, same "build a clean, readable
+            # recombination" precedent as network_connection_csv_row/
+            # network_flow_csv_row above. `description` is appended too
+            # (not dropped) even though this sample's own value never
+            # varies -- a real appliance export would presumably vary it
+            # per event.
+            raw_message = (
+                f"{header.get('event_type')}: {header.get('source_ip')} -> {header.get('dest_ip')} "
+                f"({header.get('description')})"
+            )
+
+        if record.format == "network_traffic_anomaly_csv_row":
+            # network_traffic_anomaly_csv_row (parsers.py, US-106): no
+            # free-text message field at all -- this is a fully structured
+            # traffic-classification row (IPs/protocol/packet size/anomaly
+            # flag). Same "build a clean, readable recombination"
+            # precedent as network_connection_csv_row/network_flow_csv_row
+            # above.
+            raw_message = (
+                f"{header.get('protocol')} {header.get('source_ip')} -> {header.get('dest_ip')} "
+                f"({header.get('packet_size')}B, {header.get('security_event')})"
+            )
+
         if record.format == "proxifier_status_line" and header.get("message") is None:
             # proxifier_status_line (parsers.py, US-87): the
             # "(Automatic DNS mode detection) ..." branch has no
@@ -2761,6 +2789,38 @@ class Normalizer:
             if action in ("DENY", "BLOCK", "REJECT", "DROP"):
                 severity = Severity.WARN
             elif action in ("ALLOW", "PASS", "ACCEPT"):
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "network_appliance_event_csv_row":
+            # network_appliance_event_csv_row (parsers.py, US-105):
+            # `event_type` is a real, closed 3-value enum already in the
+            # data (IDS Alert/Firewall Log/Access Denied), not guessed.
+            # IDS Alert and Access Denied both represent the appliance
+            # actively flagging or stopping something -- same "worth a
+            # human's attention" reasoning as network_security_csv_row's
+            # own DENY/BLOCK mapping just above -- so WARN. A plain
+            # "Firewall Log" entry is this dataset's routine category (it
+            # never itself distinguishes allow vs. deny -- see this
+            # format's own comment in parsers.py), so INFO, the same
+            # routine-case treatment as ALLOW/PASS above.
+            event_type = (header.get("event_type") or "").strip()
+            if event_type in ("IDS Alert", "Access Denied"):
+                severity = Severity.WARN
+            elif event_type == "Firewall Log":
+                severity = Severity.INFO
+
+        if severity is Severity.UNKNOWN and record.format == "network_traffic_anomaly_csv_row":
+            # network_traffic_anomaly_csv_row (parsers.py, US-106):
+            # `security_event` is a real, closed 2-value enum already in
+            # the data (Normal/Anomaly) -- this dataset's own explicit
+            # anomaly classification, not inferred from anything else.
+            # Anomaly -> WARN (same "flagged traffic is worth a human's
+            # attention" reasoning as network_appliance_event_csv_row/
+            # network_security_csv_row above), Normal -> INFO.
+            security_event = (header.get("security_event") or "").strip()
+            if security_event == "Anomaly":
+                severity = Severity.WARN
+            elif security_event == "Normal":
                 severity = Severity.INFO
 
         if severity is Severity.UNKNOWN and record.format == "os_event_csv_row":

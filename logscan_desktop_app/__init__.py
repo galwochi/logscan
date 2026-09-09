@@ -16,7 +16,7 @@ Wiring the views to real ingested data is later work (US-14/15/16).
 # now shown in the window title AND the status bar (see main_window.py) so
 # any future screenshot or bug report makes the running build unambiguous
 # at a glance. Bump this on every delivered zip.
-__version__ = "4.9.156"
+__version__ = "4.9.157"
 __build_date__ = "2026-09-09"
 
 from logscan_desktop_app.main_window import MainWindow

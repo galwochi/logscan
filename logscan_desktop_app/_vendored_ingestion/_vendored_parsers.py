@@ -3262,6 +3262,103 @@ LOG_FORMATS.extend([
         r"(?P<bytes_received>\d+)$")),
 ])
 
+# US-105/US-106 (2026-09-09). Gal re-uploaded the same 4-file batch US-104
+# had already flagged 2 of these files from as deliberately-deferred
+# follow-up candidates (see that US's own notes doc), plus a fresh
+# `logscan.log`, and asked to open a US for "network_logs format" support.
+# `Network_Flow_Data_logs.csv` in this batch is already fully covered by
+# `network_flow_csv_row` just above (US-104, shipped v4.9.154) -- reran
+# `ingest_file()` against the complete file before writing anything here
+# and confirmed 50/51 lines still recognized (only the header stays
+# unrecognized, as expected), 0 regression. The other 2 files were
+# confirmed genuinely still 100% unrecognized against this codebase's
+# CURRENT (pre-this-change) LOG_FORMATS table, exactly as US-104 found:
+#
+#   - `Network_Security_Appliances_Logs.csv` (capital "Logs", spaced
+#     headers -- a DIFFERENT file from US-98's own lowercase
+#     `Network_Security_Appliances_logs.csv`, which has a different
+#     column layout entirely and is unaffected by this change): 100
+#     real data lines, 0 exceptions, confirmed against the COMPLETE file.
+#     Shape: `Timestamp,Source IP,Destination IP,Event Type,Description`,
+#     e.g. `2023-10-07 17:57:59.279,192.168.100.10,10.0.173.77,IDS
+#     Alert,Sample log description`. Two things distinguish this from
+#     every other network_* CSV format already in this file: (1) its
+#     timestamp always carries milliseconds (100/100 real rows, format
+#     `HH:MM:SS.mmm`) -- no existing format's timestamp regex accepts
+#     the literal "." right after seconds, so this can never collide
+#     with `network_security_csv_row` (US-98) or `os_event_csv_row`
+#     (US-97) even though its field count is close to theirs; (2)
+#     `Event Type` is a real, closed 3-value enum confirmed against the
+#     complete file (IDS Alert/Firewall Log/Access Denied) -- tightened
+#     to that exact closed set rather than left generic, same
+#     collision-safety correction `os_event_csv_row` (US-97) already
+#     required after its own generic `event` capture was found to
+#     over-match in the full regression suite. `Description` is the
+#     same literal placeholder string ("Sample log description") on
+#     every single row in this sample -- kept as a captured, displayed
+#     field anyway (not hardcoded away) since a real appliance export
+#     would presumably vary it per event, and this format shouldn't
+#     silently drop a field just because this sample's own value never
+#     varies.
+#
+#   - `network_data_one_month.csv`: 200 real data lines, 0 exceptions,
+#     confirmed against the COMPLETE file. Shape: `Timestamp,SourceIP,
+#     DestinationIP,Protocol,PacketSize,SecurityEvent`, e.g.
+#     `2023-11-16 10:08:59,192.168.1.35,203.0.113.90,UDP,978,Normal`.
+#     `SecurityEvent` is a real, closed 2-value enum confirmed against
+#     the complete file (Normal/Anomaly) -- this dataset's own explicit
+#     anomaly classification, and unlike `network_flow_csv_row`'s
+#     byte-counter fields (US-104) or `network_connection_csv_row`'s
+#     log_type (US-95), a genuine, mechanically-extractable severity
+#     signal. Tightened to the exact closed set for the same
+#     collision-safety reason as `Event Type` above (`os_event_csv_row`
+#     precedent) rather than left generic, since this is exactly the
+#     field severity gets derived from. `Protocol` (TCP/UDP in this
+#     sample) is left generic (`[A-Za-z]+`), same "don't hardcode beyond
+#     real evidence" precedent as `network_connection_csv_row`/
+#     `network_flow_csv_row`'s own protocol fields -- a real export
+#     could legitimately also log ICMP or other protocols this sample
+#     never happened to capture. `PacketSize` is a plain traffic-volume
+#     counter, not itself a severity signal.
+#
+# Neither new format's field count (5 and 6 respectively) collides with
+# any existing `network_*`/`os_event_csv_row` format's own field count
+# (4: network_security_csv_row/os_event_csv_row; 7: network_connection_
+# csv_row; 8: network_flow_csv_row) -- confirmed by construction (unique,
+# non-overlapping field counts across every format sharing this
+# timestamp+IP+IP shape) and re-confirmed by the full cross-format
+# collision sweep described in this US's own notes doc. Both registered
+# LAST, appended after every other CSV format in this file, same
+# convention as `network_flow_csv_row`'s (US-104) own placement.
+LOG_FORMATS.extend([
+    # US-105: Network_Security_Appliances_Logs.csv (capital "Logs",
+    # spaced headers). Severity mirrors this project's own established
+    # "flagged/blocked traffic -> WARN, routine -> INFO" precedent
+    # (pfsense_filterlog, network_security_csv_row/US-98): IDS Alert and
+    # Access Denied both represent an appliance actively flagging or
+    # stopping something -> WARN; a plain "Firewall Log" category entry
+    # (this dataset never tells us whether it was itself an allow or a
+    # deny -- just the category) is treated as the routine case -> INFO.
+    # See normalizer.py's own severity block for the exact mapping.
+    ("network_appliance_event_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}),"
+        r"(?P<source_ip>[\d.]+),"
+        r"(?P<dest_ip>[\d.]+),"
+        r"(?P<event_type>IDS Alert|Firewall Log|Access Denied),"
+        r"(?P<description>.*)$")),
+    # US-106: network_data_one_month.csv. Severity comes directly from
+    # this dataset's own explicit anomaly classification: Anomaly -> WARN
+    # (mirrors the same "flagged -> WARN" precedent as US-105 just above
+    # and network_security_csv_row/US-98), Normal -> INFO.
+    ("network_traffic_anomaly_csv_row", re.compile(
+        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),"
+        r"(?P<source_ip>[\d.]+),"
+        r"(?P<dest_ip>[\d.]+),"
+        r"(?P<protocol>[A-Za-z]+),"
+        r"(?P<packet_size>\d+),"
+        r"(?P<security_event>Normal|Anomaly)$")),
+])
+
 # ---------- Content-based type sniffing (catches mislabeled files like banners.log) ----------
 def sniff_actual_type(path):
     """Best-effort detection of a file's REAL structure, regardless of its extension."""
