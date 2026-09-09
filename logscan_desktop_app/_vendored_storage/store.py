@@ -104,6 +104,39 @@ class LogStore:
     MAX_AGE_DAYS = 30
     MIN_FREE_DISK_BYTES = 5 * 1024 ** 3  # 5GB
 
+    # 2026-09-08 (real incident, Gal: "13 gb disk space, both" -- see
+    # claude/2026-09-08-enforce-retention-never-called-disk-full-notes.md
+    # for the full writeup): confirmed by grepping the whole app source
+    # tree that `enforce_retention()` below had ZERO callers anywhere
+    # outside this file -- the "hard, non-configurable" 30-day-age /
+    # 5GB-free-disk policy this class's own docstring describes was fully
+    # built and tested but never actually ran during real use. A real
+    # ~5-hour continuous import (`HDFS_v1.zip`, 16994.94s) filled Gal's
+    # disk all the way to `DiskFullError` because nothing was ever
+    # freeing space along the way.
+    #
+    # This constant is the opportunistic half of the two-part fix Gal
+    # approved ("both"): `insert_many()`'s own per-chunk checkpoint loop
+    # (below) now also checks free disk space, and proactively calls
+    # `enforce_retention()` well BEFORE hitting the hard
+    # `MIN_FREE_DISK_BYTES` floor -- 2x that floor gives real retention
+    # (which itself deletes in small batches and rechecks, see
+    # `enforce_retention()`'s own docstring) room to actually work before
+    # an import runs the disk all the way down to zero. The second half
+    # of the fix -- a periodic background check independent of active
+    # ingest, for the 30-day age cutoff and for disk pressure building up
+    # from OTHER sources while nothing is importing -- lives in
+    # `retention_worker.py`/`main_window.py`, not here.
+    _RETENTION_CHECK_MARGIN_BYTES = 2 * MIN_FREE_DISK_BYTES  # 10GB
+    # How often (in real seconds) `insert_many()`'s opportunistic check is
+    # allowed to actually run `enforce_retention()` -- distinct from
+    # `progress_every` (which is in ROWS, and can fire many times a
+    # second on a fast machine/small chunk size). Without this, a long
+    # import with free space parked just under the margin above would
+    # call the (real DELETE + commit, not free) `enforce_retention()` at
+    # every single checkpoint for the entire rest of the import.
+    _RETENTION_CHECK_COOLDOWN_SECONDS = 60.0
+
     def __init__(
         self,
         db_path: str,
@@ -118,6 +151,11 @@ class LogStore:
         # Injectable so tests (and any future "which volume?" config) don't depend on the
         # real filesystem's free space -- defaults to the actual disk holding the DB file.
         self._disk_free_bytes_fn = disk_free_bytes_fn or self._real_disk_free_bytes
+        # 2026-09-08: 0.0 (not time.time()) deliberately -- the FIRST
+        # checkpoint of a brand-new LogStore's first import should be
+        # allowed to check immediately, not wait out a full cooldown
+        # window first. See `_maybe_enforce_retention_opportunistically()`.
+        self._last_retention_check_ts = 0.0
 
     def _real_disk_free_bytes(self) -> int:
         directory = Path(self.db_path).resolve().parent
@@ -368,9 +406,34 @@ class LogStore:
         multi-log investigation to guess. Purely additive -- no behavior
         change, only a new log line that stays silent in the overwhelming
         majority of calls (anything under 1.0s total, i.e. virtually
-        every real call in this project's own evidence so far)."""
+        every real call in this project's own evidence so far).
+
+        2026-09-08 (real incident, Gal: "13 gb disk space, both" -- see
+        `_RETENTION_CHECK_MARGIN_BYTES`'s own comment above and
+        claude/2026-09-08-enforce-retention-never-called-disk-full-notes.md
+        for the full writeup): the SAME `progress_every` checkpoints used
+        for `on_progress`/`should_cancel` now also opportunistically call
+        `enforce_retention()` once free disk space drops within
+        `_RETENTION_CHECK_MARGIN_BYTES` of the hard floor -- see
+        `_maybe_enforce_retention_opportunistically()`. This is the fix
+        for exactly the failure mode that produced a real `DiskFullError`
+        on Gal's machine: a single very long streamed import (`HDFS_v1.
+        zip`, ~4.7 hours) that ran the disk all the way to zero because
+        nothing was ever freeing space along the way, even though the
+        30-day-age/5GB-free-disk retention policy this project's own
+        architecture calls "hard, non-configurable" was already fully
+        built. Cooldown-gated (see that constant's own comment) so this
+        never turns into a real DELETE+commit on every single checkpoint
+        -- only when actually needed, and not more than once every
+        `_RETENTION_CHECK_COOLDOWN_SECONDS`."""
         count = 0
         total = 0
+        # Accumulates time spent in _maybe_enforce_retention_opportunistically()
+        # across every checkpoint so it can be reported as its OWN segment
+        # below (and subtracted back out of row_inserts) instead of
+        # silently inflating that number -- see this method's own
+        # 2026-09-08 docstring addendum above.
+        _retention_elapsed = 0.0
         _insert_many_started = time.perf_counter()
         try:
             for total, r in enumerate(records, start=1):
@@ -382,6 +445,7 @@ class LogStore:
                     if should_cancel is not None and should_cancel():
                         self._commit_or_raise_disk_full()
                         return count
+                    _retention_elapsed += self._maybe_enforce_retention_opportunistically()
         except DiskFullError:
             # 2026-09-05: same "partial progress is kept, not rolled back"
             # principle should_cancel()'s own early return above already
@@ -415,15 +479,20 @@ class LogStore:
                     commit_exc,
                 )
             raise
-        _row_insert_loop_elapsed = time.perf_counter() - _insert_many_started
+        # _retention_elapsed subtracted out here -- see this method's own
+        # 2026-09-08 docstring addendum: without this, real opportunistic
+        # DELETE+commit work would silently inflate row_inserts, making
+        # that number lie about what was actually slow.
+        _row_insert_loop_elapsed = time.perf_counter() - _insert_many_started - _retention_elapsed
         _commit_started = time.perf_counter()
         self._commit_or_raise_disk_full()
         _commit_elapsed = time.perf_counter() - _commit_started
         _total_elapsed = time.perf_counter() - _insert_many_started
         if _total_elapsed > 1.0:
             logger.warning(
-                "insert_many: took %.3fs total -- breakdown: row_inserts=%.3fs commit=%.3fs (rows=%d)",
-                _total_elapsed, _row_insert_loop_elapsed, _commit_elapsed, total,
+                "insert_many: took %.3fs total -- breakdown: row_inserts=%.3fs commit=%.3fs "
+                "retention=%.3fs (rows=%d)",
+                _total_elapsed, _row_insert_loop_elapsed, _commit_elapsed, _retention_elapsed, total,
             )
         if on_progress is not None and total and total % progress_every != 0:
             on_progress(total)  # final call always reflects the true total, not just the last checkpoint
@@ -461,6 +530,79 @@ class LogStore:
             if _is_disk_full_error(exc):
                 raise DiskFullError(str(exc)) from exc
             raise
+
+    def _maybe_enforce_retention_opportunistically(self) -> float:
+        """2026-09-08 (real incident -- see `_RETENTION_CHECK_MARGIN_BYTES`'s
+        own comment and claude/2026-09-08-enforce-retention-never-called-
+        disk-full-notes.md for the full writeup): called from
+        `insert_many()`'s existing `progress_every` checkpoints. Checks
+        free disk space (cheap -- one `shutil.disk_usage()` stat call) and,
+        only when it's within `_RETENTION_CHECK_MARGIN_BYTES` of the hard
+        floor AND at least `_RETENTION_CHECK_COOLDOWN_SECONDS` has passed
+        since the last check, proactively calls `enforce_retention()` --
+        the exact same "hard, non-configurable" 30-day-age/5GB-free-disk
+        policy this class has always had, just never actually invoked
+        anywhere in the running app until now.
+
+        Returns the real wall-clock time this call took (0.0 in the
+        overwhelming majority of calls -- cooldown not yet elapsed, or
+        free space comfortably above the margin) so `insert_many()` can
+        report it as its OWN `retention=` segment in the `insert_many:
+        took ...` breakdown, rather than letting real DELETE+commit work
+        silently inflate `row_inserts=` and misattribute what was actually
+        slow -- the same "don't guess, measure explicitly" discipline this
+        project has followed at every other diagnostic call site.
+
+        Side effect worth knowing about (not a bug): `enforce_retention()`
+        -> `_delete_where()`/`_delete_oldest()` each call `self._conn.
+        commit()` internally. When this fires mid-chunk, it commits
+        whatever rows THIS chunk has already inserted so far, ahead of
+        insert_many()'s own end-of-chunk commit -- exactly the same
+        "partial progress is kept, not rolled back" principle already
+        established for the `should_cancel`/`DiskFullError` paths in this
+        same method, just triggered by a proactive cleanup instead of a
+        cancellation or a hard failure. The loop continues correctly
+        afterward -- sqlite3's default isolation mode starts a fresh
+        implicit transaction on the very next `execute()`."""
+        started = time.perf_counter()
+        now = time.time()
+        if now - self._last_retention_check_ts < self._RETENTION_CHECK_COOLDOWN_SECONDS:
+            return 0.0
+        self._last_retention_check_ts = now
+        try:
+            free_bytes = self._disk_free_bytes_fn()
+        except OSError:
+            # Same caution as every other disk-stat call site in this
+            # project -- failing to STAT free space must never itself
+            # break an otherwise-healthy import. Left for the next
+            # checkpoint (or the periodic RetentionWorker backstop, see
+            # retention_worker.py/main_window.py) to retry.
+            logger.warning("insert_many: could not stat free disk space for opportunistic retention check", exc_info=True)
+            return time.perf_counter() - started
+        if free_bytes >= self._RETENTION_CHECK_MARGIN_BYTES:
+            return time.perf_counter() - started
+        try:
+            result = self.enforce_retention(now)
+        except Exception:
+            # Retention failing must never take down an in-progress
+            # import -- log it and let the next checkpoint (or the
+            # periodic backstop) try again.
+            logger.exception(
+                "insert_many: opportunistic enforce_retention() failed (non-fatal -- import "
+                "continues, will retry at the next checkpoint)"
+            )
+            return time.perf_counter() - started
+        if result.total_deleted:
+            logger.warning(
+                "insert_many: opportunistic retention freed space mid-import -- deleted %d row(s) "
+                "(%d by age, %d by disk pressure); free space was %.2fGB, now %s",
+                result.total_deleted,
+                result.deleted_by_age,
+                result.deleted_by_disk_pressure,
+                free_bytes / (1024 ** 3),
+                f"{result.free_bytes_after / (1024 ** 3):.2f}GB" if result.free_bytes_after is not None else "unknown",
+            )
+        return time.perf_counter() - started
 
     def retag_source_as_reference_file(self, source: str) -> int:
         """US-40 (2026-08-19, seventh disclosed deviation -- see this
@@ -576,6 +718,33 @@ class LogStore:
     # ---- retention (US-01 confirmed: 30-day window OR 5GB-free-disk hard trigger,
     #      whichever fires, oldest-first deletion, not configurable) ----
 
+    # 2026-09-08 (real bug, uncovered while wiring enforce_retention() into
+    # ACTUAL use for the first time ever -- see claude/2026-09-08-enforce-
+    # retention-never-called-disk-full-notes.md for why nothing had called
+    # this method before now, and the follow-up doc for this specific
+    # discovery): the disk-pressure loop below used to have NO upper bound
+    # on how much it would delete in a single call -- `while free_bytes <
+    # MIN_FREE_DISK_BYTES: delete a batch; recheck` will happily delete
+    # the ENTIRE table if free space can't be reclaimed by deleting from
+    # log_records at all, e.g. something ELSE on the same disk (another
+    # application, or simply a small/quota-constrained volume) is what's
+    # actually eating the space, not LogScan's own database. Confirmed
+    # directly: this project's own dev sandbox has ~9.8GB of real,
+    # container-wide free disk space that has nothing to do with any one
+    # test's tiny SQLite file -- the FIRST real caller of this method
+    # (the opportunistic in-ingest check just wired in) made a real test
+    # spin, deleting its entire table 100 rows at a time, because
+    # free_bytes never improved no matter how much got deleted. Bounding
+    # the batches per call means (a) a single call can never wipe an
+    # entire real database's worth of legitimate log history chasing a
+    # disk-pressure condition it cannot actually resolve, and (b)
+    # sustained real pressure still gets addressed incrementally, over
+    # REPEATED calls (the opportunistic per-chunk check during ingest, and
+    # the periodic RetentionWorker backstop both call this again and
+    # again), rather than needing to be resolved in one single, unbounded
+    # pass.
+    _MAX_DISK_PRESSURE_BATCHES_PER_CALL = 100  # 100 batches * 100 rows/batch = 10,000 rows max deleted per call
+
     def enforce_retention(self, now: float) -> RetentionResult:
         cutoff = now - self.MAX_AGE_DAYS * 86400
         deleted_by_age = self._delete_where("ingested_at < ?", (cutoff,))
@@ -589,14 +758,29 @@ class LogStore:
         # until either we clear the threshold or run out of rows -- avoids deleting more
         # than necessary, and avoids re-statting the disk on every single row.
         BATCH = 100
-        while free_bytes < self.MIN_FREE_DISK_BYTES:
+        batches_run = 0
+        while free_bytes < self.MIN_FREE_DISK_BYTES and batches_run < self._MAX_DISK_PRESSURE_BATCHES_PER_CALL:
             n = self._delete_oldest(BATCH)
+            batches_run += 1
             if n == 0:
                 break
             deleted_by_disk_pressure += n
             self._conn.execute("PRAGMA incremental_vacuum")  # actually return freed pages to the OS
             self._conn.commit()
             free_bytes = self._disk_free_bytes_fn()
+
+        if free_bytes < self.MIN_FREE_DISK_BYTES and batches_run >= self._MAX_DISK_PRESSURE_BATCHES_PER_CALL:
+            logger.warning(
+                "enforce_retention: stopped after deleting %d row(s) for disk pressure (hit this "
+                "call's own %d-batch cap) -- free space is still only %.2fGB, below the %.0fGB "
+                "floor. If this keeps recurring, something OTHER than LogScan's own data may be "
+                "filling the disk -- a later call (the next ingest checkpoint, or the periodic "
+                "retention check) will pick up where this one stopped.",
+                deleted_by_disk_pressure,
+                self._MAX_DISK_PRESSURE_BATCHES_PER_CALL,
+                free_bytes / (1024 ** 3),
+                self.MIN_FREE_DISK_BYTES / (1024 ** 3),
+            )
 
         return RetentionResult(
             deleted_by_age=deleted_by_age,

@@ -41,6 +41,7 @@ from logscan_desktop_app.alert_service import AlertService
 from logscan_desktop_app.app_logging import default_log_dir, get_logger
 from logscan_desktop_app.detection_service import DetectionService
 from logscan_desktop_app.ingested_store import IngestedStore
+from logscan_desktop_app.retention_worker import RetentionWorker
 from logscan_desktop_app.sample_data import ACTIVE_ALERT_COUNT, TOTAL_ISSUE_COUNT
 from logscan_desktop_app.search_service import SearchService
 from logscan_desktop_app.startup_detection_worker import StartupDetectionWorker
@@ -69,6 +70,22 @@ _NAV_BADGE_PREFIX = {
     "issues": "\U0001F41E  Issues",
     "alerts": "\U0001F514  Alert Center",
 }
+
+# 2026-09-08 (real incident -- see retention_worker.py's own module
+# docstring and claude/2026-09-08-enforce-retention-never-called-disk-
+# full-notes.md for the full writeup; Gal's explicit choice when asked:
+# "13 gb disk space, both"): how often MainWindow spawns a RetentionWorker
+# independent of whether anything is actively importing. This is
+# deliberately a much LONGER cadence than the opportunistic, per-chunk
+# check `insert_many()` now also does during active ingest (store.py's
+# `_RETENTION_CHECK_COOLDOWN_SECONDS`, 60s) -- this one's job is just the
+# backstop cases that check can never see (the 30-day age cutoff, and
+# disk pressure building up from sources OTHER than LogScan's own
+# imports while nothing is actively ingesting at all), not to race the
+# in-ingest check. 30 minutes is frequent enough that "disk got low while
+# the app just sat open" gets caught well within a normal work session,
+# without adding meaningful background load.
+_RETENTION_TIMER_INTERVAL_MS = 30 * 60 * 1000
 
 # (nav key, object name, view index, button label) -- one row per nav item,
 # in the exact order the wireframe uses (dashboard, explorer, issues,
@@ -327,6 +344,21 @@ class MainWindow(QMainWindow):
         # ingested_store above); Log Explorer's search/filter/histogram
         # all read from here. See search_service.py's module docstring.
         self.search_service = SearchService(db_path=db_path)
+
+        # 2026-09-08 (real incident, Gal: "13 gb disk space, both" -- see
+        # retention_worker.py's own module docstring for the full
+        # writeup): periodic half of the two-part retention fix. Kept as
+        # an attribute (not a local variable) for the same reason as
+        # `_startup_detection_worker` below -- so the running QThread
+        # isn't garbage-collected mid-run, and so `closeEvent()` can find
+        # and wait for it. `None` until the first tick actually starts one
+        # -- checked by `_run_periodic_retention()`'s own reentrancy guard
+        # and by `closeEvent()`.
+        self._retention_worker: Optional[RetentionWorker] = None
+        self._retention_timer = QTimer(self)
+        self._retention_timer.setInterval(_RETENTION_TIMER_INTERVAL_MS)
+        self._retention_timer.timeout.connect(self._run_periodic_retention)
+        self._retention_timer.start()
 
         # Real Issues/Alert Center data (v4.8, 2026-08-12): US-09
         # clustering + US-11 ranking + US-10 spike detection, all read
@@ -659,6 +691,40 @@ class MainWindow(QMainWindow):
             }
         )
 
+    def _run_periodic_retention(self) -> None:
+        """`_retention_timer.timeout` handler (2026-09-08 -- see
+        retention_worker.py's own module docstring for the full incident
+        writeup). Reentrancy-guarded the same way every other periodic/
+        rebuild-triggered worker in this project is (AlertsView._rebuild()'s
+        `_evaluating`, DashboardView/IssuesView's `_rebuilding`): if a
+        PREVIOUS tick's RetentionWorker is still running (a very large
+        database's age-cutoff delete can genuinely take a while), this
+        tick is simply skipped rather than starting a second, overlapping
+        writer connection -- the next tick, 30 minutes later, tries again.
+        Nothing here needs the result rendered anywhere -- unlike Alerts/
+        Dashboard/Issues, retention has no UI of its own; the worker
+        itself already logs what (if anything) it deleted."""
+        if self._retention_worker is not None and self._retention_worker.isRunning():
+            return
+        self._retention_worker = RetentionWorker(self.search_service.db_path, self)
+        self._retention_worker.finished_ok.connect(self._on_retention_finished)
+        self._retention_worker.error.connect(self._on_retention_error)
+        self._retention_worker.start()
+
+    def _on_retention_finished(self, result) -> None:  # noqa: ARG002 -- already logged by the worker itself
+        """`RetentionWorker.finished_ok` handler. Nothing to do here --
+        purely a hook point for tests/future UI (e.g. a "last cleaned up
+        at..." status line) to attach to without changing the worker
+        itself; `RetentionWorker.run()` already logs the outcome."""
+        return
+
+    def _on_retention_error(self, message: str) -> None:
+        """`RetentionWorker.error` handler: retention failing is never
+        fatal to the app (same principle as the opportunistic in-ingest
+        check's own try/except in store.py) -- just log it and let the
+        next scheduled tick try again."""
+        logger.warning("Periodic RetentionWorker failed (%s) -- will retry at the next scheduled check", message)
+
     def _dashboard_navigate(self, nav_key: str, explorer_filter: Optional[dict]) -> None:
         """US-15 AC3's deep-link entry point, passed into DashboardView as
         `on_navigate`: switches views via the normal `go_to()`, then --
@@ -823,6 +889,15 @@ class MainWindow(QMainWindow):
         if worker is not None and worker.isRunning():
             worker.request_cancel()
             worker.wait(5000)
+        # 2026-09-08: stop the periodic retention timer and wait for any
+        # in-flight RetentionWorker -- same "never destroy a QThread while
+        # it's still running" reasoning as every worker above (see
+        # retention_worker.py's own module docstring for why this worker
+        # exists at all). Stopping the timer first means no NEW tick can
+        # start one while this wait is in progress.
+        self._retention_timer.stop()
+        if self._retention_worker is not None and self._retention_worker.isRunning():
+            self._retention_worker.wait(5000)
         # Close the persistent search index's SQLite connection cleanly
         # (US-14) -- not strictly required (SQLite is fine with a process
         # just exiting), but leaves no dangling -wal/-shm sidecar files
